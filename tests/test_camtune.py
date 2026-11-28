@@ -123,6 +123,47 @@ def test_a_setting_that_does_nothing_is_skipped():
     assert trials < run.total
 
 
+def test_pulsing_from_light_flicker():
+    """Short exposures under 60 Hz lights pulse frame to frame (LEFT at exposure 18, 2026-11-28)."""
+    steady = [120, 121, 119, 120, 122, 120, 119, 121]
+    pulsing = [80, 150, 95, 160, 70, 140, 90, 155]
+    assert ct.pulsing(steady) < 0.02
+    assert ct.pulsing(pulsing) > 0.2
+    good = ct.Measure(tags=3.0, fps=100, mean=120, blown=0, crushed=0, contrast=120, pulse=0.01)
+    pulsy = ct.Measure(tags=3.5, fps=100, mean=120, blown=0, crushed=0, contrast=120, pulse=0.25)
+    mild = ct.Measure(tags=3.0, fps=100, mean=120, blown=0, crushed=0, contrast=120, pulse=0.06)
+    assert ct.picture_problem(pulsy) == "pulsing" and ct.picture_problem(mild) == ""
+    assert ct.score(good, 100) > ct.score(pulsy, 100)  # more tags, but pulsing: thrown out
+    assert ct.score(good, 100) > ct.score(mild, 100)  # some pulsing costs a little
+
+
+def test_tuning_moves_away_from_pulsing_and_tries_83():
+    """Model of the shop lights: exposures shorter than one 120 Hz flicker cycle (83) pulse, the more
+    the shorter. Tags are the same everywhere; tuning should end at a steady exposure."""
+    start = {"exposure_time_absolute": 18.0, "gamma": 72.0, "contrast": 8.0, "brightness": -39.0}
+    ranges = {"exposure_time_absolute": (1, 5000, 1.0), "gamma": (64, 300, 1.0), "contrast": (0, 95, 1.0), "brightness": (-64, 64, 1.0)}
+    run = ct.TuneRun(start, ranges, framerate=100)
+    tried = []
+    while (t := run.next_trial()) is not None:
+        tried.append(t["exposure_time_absolute"])
+        e = t["exposure_time_absolute"]
+        cycles = e / 83.33
+        frac = abs(cycles - round(cycles)) if cycles >= 1 else 1 - cycles
+        c = ct.Collector()
+        for _ in range(8):
+            c.add_tags(3.0)
+            c.add_fps(100)
+        c.add_image(min(200, 40 + e), 0, 0, 120)
+        swing = 0.3 * frac  # how much the frames differ
+        c.set_frames([120 * (1 + swing * (1 if i % 2 else -1)) for i in range(16)])
+        m = c.result()
+        run.report(ct.score(m, 100), m)
+    assert 83.0 in tried
+    assert ct.picture_problem(run.before_measure) == "pulsing"
+    assert run.best["exposure_time_absolute"] >= 75, run.best  # moved away from the pulsing
+    assert (run.after_measure.pulse or 0) < 0.05
+
+
 def test_same_settings_helpers():
     a = {"exposure_time_absolute": 10.0, "gamma": 100.0, "contrast": 10.0, "brightness": 0.0}
     b = {"exposure_time_absolute": 60.0, "gamma": 170.0, "contrast": 32.0, "brightness": -10.0}

@@ -110,6 +110,9 @@ def test_slow_ui_drops_frames_instead_of_queueing():
             app.processEvents()
             time.sleep(0.01)
         assert len(frames) - queued > 15
+        # every received frame has a brightness reading (for pulsing), even frames the UI skipped
+        per_frame = r.brightness_since(time.time() - 1.0)
+        assert len(per_frame) > 20 and all(80 < b < 100 for b in per_frame), per_frame[:5]
     finally:
         r.stop()
         stop.set()

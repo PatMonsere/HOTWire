@@ -218,6 +218,7 @@ class CamRun:
     state: str = "next"  # next | applying | settle | measure
     phase: str = "trial"  # trial | orig (group: measuring each camera at its own settings first)
     t0: float = 0.0
+    t_wall: float = 0.0  # time.time() when measuring started (frame times from the stream readers)
     applied: dict[str, dict] = field(default_factory=dict)  # settings HOTVision has right now, per camera
     last_seq: dict[str, int] = field(default_factory=dict)
     posts_left: int = 0
@@ -253,6 +254,7 @@ class CamerasTab(QWidget):
         self.owned: set[str] = set()  # cams changed by this HOTWire session (not to ask about)
         self.ranges: dict[str, dict] = {}
         self._asked_recover = False
+        self._session_start = time.time()
         self._tune_dev = None
         ctx.tick.connect(self._nt_sync)  # drop the subscription while the FMS is attached
         ctx.tick.connect(self._recovery_check)
@@ -436,7 +438,7 @@ class CamerasTab(QWidget):
 
     def _changed_cams(self) -> list[str]:
         dev = self.device()
-        cams = set(self.review)
+        cams = {c for c, r in self.review.items() if not r.get("unchanged")}
         if dev:
             cams |= set(self.pending.cameras(dev.name))
         return sorted(cams - set(self.runs))
@@ -765,6 +767,10 @@ class CamerasTab(QWidget):
         s = self.ctx.settings
         pending = self.pending
         backup = self._backup_needed(dev)
+        # this session's change: mark it BEFORE the pending entry is written in the background, or the
+        # crash-recovery check (every second) sees a pending camera it doesn't own and asks about it
+        # (seen 2026-11-28: "Camera tuning wasn't finished" right after Apply)
+        self.owned.add(cam)
 
         def work(job):
             raw = http_get_json(dev, s, "/api/cameras")
@@ -928,11 +934,15 @@ class CamerasTab(QWidget):
                     run.colls[cam].reset()
                     tile = self.tiles.get(cam)
                     run.last_seq[cam] = tile.reader.st.image_seq if tile and tile.reader else -1
-                run.state, run.t0 = "measure", now
+                run.state, run.t0, run.t_wall = "measure", now, time.time()
             elif run.state == "measure":
                 for cam in run.cams:
                     self._sample(run, cam, nt)
                 if now - run.t0 >= ct.MEASURE_S:
+                    for cam in run.cams:  # every frame of the window: pulsing from light flicker
+                        tile = self.tiles.get(cam)
+                        if tile is not None and tile.reader is not None:
+                            run.colls[cam].set_frames(tile.reader.brightness_since(run.t_wall))
                     ms = {cam: run.colls[cam].result() for cam in run.cams}
                     scores = [ct.score(ms[c], run.framerates.get(c)) for c in run.cams]
                     sc = sum(scores) / len(scores)
@@ -1014,8 +1024,17 @@ class CamerasTab(QWidget):
         else:
             cam = run.cams[0]
             if tune.kept_before:
-                # nothing clearly better: the camera is back on its old settings, nothing to keep or undo
-                self.review.pop(cam, None)
+                # nothing clearly better: the camera is back on its old settings, nothing to keep or undo,
+                # but the table still shows what was measured
+                self.review[cam] = {
+                    "before": tune.before,
+                    "after": tune.best,
+                    "before_m": tune.before_measure,
+                    "after_m": tune.after_measure,
+                    "before_score": tune.before_score,
+                    "after_score": tune.after_score,
+                    "unchanged": True,
+                }
                 dev = self.device() or self._tune_dev
                 if dev is not None:
                     self.pending.remove(dev.name, cam)
@@ -1240,7 +1259,13 @@ class CamerasTab(QWidget):
         dev = self.device()
         if dev is None or not self.ctx.nt.connected:
             return
-        stale = {c: b for c, b in self.pending.cameras(dev.name).items() if c not in self.owned}
+        # only changes from an EARLIER session (saved before this one started), never this session's own
+        entries = self.pending.load().get(dev.name, {})
+        stale = {
+            c: dict(e["before"])
+            for c, e in entries.items()
+            if c not in self.owned and float(e.get("time", 0)) < self._session_start
+        }
         if not stale or not self.ctx.gate(manual=True, transfer=False).allowed:
             return
         self._asked_recover = True
@@ -1294,9 +1319,10 @@ class CamerasTab(QWidget):
         for r in sorted(self._unique_runs(), key=lambda r: r.name):
             what = "measuring each camera's own settings" if r.phase == "orig" else r.tune.progress
             lines.append(f"{r.name}: {what}")
-        dev = self.device()
-        waiting = set(self.review) | (set(self.pending.cameras(dev.name)) if dev else set())
-        lines += [f"{c}: changed — Keep or Undo" for c in sorted(waiting - set(self.runs))]
+        waiting = set(self._changed_cams())
+        lines += [f"{c}: changed — Keep or Undo" for c in sorted(waiting)]
+        same = sorted(c for c, r in self.review.items() if r.get("unchanged") and c not in self.runs)
+        lines += [f"{c}: no change — kept the old settings" for c in same]
         self.tune_status.setText("\n".join(lines))
         busy = bool(self.runs)
         for b in (self.b_tune, self.b_tune_all, self.b_tune_same, self.b_restore, self.b_apply):
@@ -1337,6 +1363,7 @@ class CamerasTab(QWidget):
             ("Picture contrast", lambda m: "-" if m.contrast is None else f"{m.contrast:.0f}"),
             ("Blown highlights", lambda m: "-" if m.blown is None else f"{m.blown * 100:.1f} %"),
             ("Crushed shadows", lambda m: "-" if m.crushed is None else f"{m.crushed * 100:.1f} %"),
+            ("Pulsing (flicker)", lambda m: "-" if m.pulse is None else f"{m.pulse * 100:.1f} %"),
             ("Picture", lambda m: ct.picture_problem(m) or ("OK" if m.mean is not None else "-")),
         ):
             rows.append((label, fn(bm) if bm else "", fn(am) if am else ""))

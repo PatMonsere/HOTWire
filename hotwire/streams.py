@@ -13,6 +13,7 @@ import json
 import socket
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 
 import numpy as np
@@ -153,6 +154,14 @@ class StreamReader(QObject):
         # and HOTWire grew to 51 GB and took the laptop down (2026-11-28).
         self._frame_sent_at = 0.0  # 0 = the UI has shown the last frame
         self.frames_dropped = 0
+        # (time.time(), mean brightness) of the last ~4 s of frames: pulsing from light flicker
+        self._bright: deque[tuple[float, float]] = deque(maxlen=150)
+        self._bright_lock = threading.Lock()
+
+    def brightness_since(self, t_wall: float) -> list[float]:
+        """Per-frame picture brightness (0..255) of the frames received since t_wall (time.time())."""
+        with self._bright_lock:
+            return [b for t, b in self._bright if t >= t_wall]
 
     def frame_shown(self) -> None:
         """The UI drew the last frame: the next one may be sent."""
@@ -227,6 +236,10 @@ class StreamReader(QObject):
                     last_frame = now
                     times.append(now)
                     self.st.frames += 1
+                    # every frame: a tiny brightness reading, for pulsing (light flicker) during tuning
+                    tiny = _gray_thumb(img, 32, 20)
+                    with self._bright_lock:
+                        self._bright.append((now, float(tiny.mean())))
                     if self.st.frames % 5 == 0:  # analyze every 5th frame (cheap)
                         g = _gray_thumb(img)
                         self.st.brightness = float(g.mean())

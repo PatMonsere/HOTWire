@@ -48,6 +48,9 @@ MEASURE_S = 0.5  # then measure this long (20-35 AprilTag detector frames)
 BLOWN_MAX = 0.10  # more than 10 % nearly white = washed out (tag whites merge)
 CRUSHED_MAX = 0.40  # more than 40 % nearly black = too dark
 MEAN_LO, MEAN_HI = 25.0, 200.0
+PULSE_MAX = 0.10  # brightness swinging more than 10 % frame to frame = pulsing (thrown out like washed out)
+PULSE_COST = 40.0  # score lost per unit of pulse below that (0.05 = -2 = about 0.2 tags per frame)
+FLICKER_SAFE_EXPOSURE = 83.0  # 8.33 ms = one 120 Hz light flicker cycle (60 Hz mains): no pulsing
 
 
 # ------------------------------------------------------------ ranges (v4l2-ctl -l)
@@ -98,6 +101,7 @@ class Measure:
     blown: float | None = None  # fraction nearly white
     crushed: float | None = None  # fraction nearly black
     contrast: float | None = None  # 95th - 5th percentile, 0..255
+    pulse: float | None = None  # frame-to-frame brightness swing (std / mean): light flicker
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -116,6 +120,7 @@ class Collector:
             self.amb: list[float] = []
             self.fps: list[float] = []
             self.img: list[tuple[float, float, float, float]] = []
+            self.frames: list[float] = []
 
     def add_tags(self, v) -> None:
         with self._lock:
@@ -133,6 +138,11 @@ class Collector:
         with self._lock:
             self.img.append((mean, blown, crushed, contrast))
 
+    def set_frames(self, brightness: list[float]) -> None:
+        """Every frame's brightness during the window (for pulsing)."""
+        with self._lock:
+            self.frames = list(brightness)
+
     def result(self) -> Measure:
         def avg(xs):
             return sum(xs) / len(xs) if xs else None
@@ -146,7 +156,21 @@ class Collector:
             )
             if self.img:
                 m.mean, m.blown, m.crushed, m.contrast = (avg([s[i] for s in self.img]) for i in range(4))
+            m.pulse = pulsing(self.frames)
         return m
+
+
+def pulsing(frames: list[float]) -> float | None:
+    """How much the picture's brightness swings from frame to frame (std / mean). Lights flicker at
+    120 Hz on 60 Hz mains; an exposure shorter than one flicker cycle (8.33 ms) catches each frame
+    at a different point of it, and the picture pulses (2026-11-28: LEFT at exposure 18)."""
+    if len(frames) < 6:
+        return None
+    mean = sum(frames) / len(frames)
+    if mean < 5:
+        return None
+    var = sum((b - mean) ** 2 for b in frames) / len(frames)
+    return var**0.5 / mean
 
 
 def picture_problem(m: Measure) -> str:
@@ -157,6 +181,8 @@ def picture_problem(m: Measure) -> str:
         return "washed out"
     if m.mean < MEAN_LO or (m.crushed or 0) > CRUSHED_MAX:
         return "too dark"
+    if (m.pulse or 0) > PULSE_MAX:
+        return "pulsing"
     return ""
 
 
@@ -181,6 +207,7 @@ def no_effect(ms: list[Measure]) -> bool:
         and spread([m.crushed for m in ms]) < 0.05
         and spread([m.fps for m in ms]) < 3.0
         and spread([m.tags for m in ms]) < 0.2
+        and spread([m.pulse for m in ms]) < 0.03
     )
 
 
@@ -200,6 +227,7 @@ def mean_measure(ms: list[Measure]) -> Measure:
         blown=avg([m.blown for m in ms]),
         crushed=avg([m.crushed for m in ms]),
         contrast=avg([m.contrast for m in ms]),
+        pulse=avg([m.pulse for m in ms]),
     )
 
 
@@ -234,6 +262,8 @@ def score(m: Measure, target_fps: float | None) -> float:
         s -= 2.0 * min(m.ambiguity, 1.0)
     if picture_problem(m):
         s -= 100.0  # thrown out, whatever it decodes
+    if m.pulse is not None:
+        s -= PULSE_COST * min(m.pulse, PULSE_MAX)  # some pulsing costs a little, even when it's not thrown out
     if m.mean is not None:
         s += 2.0 * (m.contrast or 0) / 255.0 - 2.0 * abs(m.mean - 110.0) / 255.0  # tie-breakers
     return s
@@ -282,7 +312,7 @@ class TuneRun:
 
     @staticmethod
     def _planned(key: str) -> int:
-        return 6 if key == "exposure_time_absolute" else 2 if key == "brightness" else 4
+        return 7 if key == "exposure_time_absolute" else 2 if key == "brightness" else 4
 
     # -- driver API
     def next_trial(self) -> dict[str, float] | None:
@@ -336,6 +366,8 @@ class TuneRun:
                 b = max(hi, 1.0)
                 a = max(lo, 1.0, b / 20)  # 1/20 of the longest is already very dark
                 coarse = [a * (b / a) ** (i / 3) for i in range(4)] if b > a else [a]
+                if lo <= FLICKER_SAFE_EXPOSURE <= hi:
+                    coarse.append(FLICKER_SAFE_EXPOSURE)  # always try the one exposure that can't pulse
             else:
                 d = 0.2 * (hi - lo)
                 coarse = [cur[key] - d, cur[key] + d] if key != "brightness" else [cur[key] - d / 2, cur[key] + d / 2]

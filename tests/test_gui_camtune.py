@@ -113,6 +113,9 @@ def test_camera_tuning_end_to_end(tmp_path, monkeypatch):
 
         # ---- crash recovery: a pending tuning from an "earlier session" is offered back
         cams.pending.add("Jetson", "FRONT", left_start)
+        d = cams.pending.load()  # it's from an earlier session: saved before this one started
+        d["Jetson"]["FRONT"]["time"] = cams._session_start - 60
+        cams.pending._save(d)
         from hotwire.streams import http_post_json
 
         http_post_json(jet, s, "/api/cameras/FRONT/settings", FAKE_BEST)  # what the crashed run left behind
@@ -166,12 +169,16 @@ def test_camera_tuning_end_to_end(tmp_path, monkeypatch):
 
         # ---- quitting puts back settings that weren't kept
         cams._select("BACK_LEFT")
+        cams._asked_recover = False  # Apply must not trigger "tuning wasn't finished" (0.5.3 bug)
+        n_asked = len(asked)
         cams.spins["exposure_time_absolute"].setValue(40)
         cams.spins["gamma"].setValue(200)
         cams.apply_settings()
         assert spin(5, lambda: cams.review.get("BACK_LEFT", {}).get("after"))  # Apply finished
         assert "BACK_LEFT" in cams.pending.cameras("Jetson")
         assert cam_settings("BACK_LEFT")["exposure_time_absolute"] == 40.0
+        spin(2.5)  # a few crash-recovery checks (one per second)
+        assert len(asked) == n_asked, asked[n_asked:]
         w.close()
         assert cam_settings("BACK_LEFT") == left_start
         assert not cams.pending.cameras("Jetson")
