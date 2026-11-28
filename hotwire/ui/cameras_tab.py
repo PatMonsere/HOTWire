@@ -17,16 +17,22 @@ Keep or Undo; quitting puts them back, and after a crash HOTWire offers to.
 
 from __future__ import annotations
 
+import json
 import math
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtGui import QColor, QImage, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QGridLayout,
@@ -202,13 +208,30 @@ class Tile(QFrame):
 # ====================================================================== tuning run state
 @dataclass
 class CamRun:
-    cam: str
+    """One tuning run: one camera, or several cameras that all get the SAME settings (group)."""
+
+    cams: list[str]
     tune: ct.TuneRun
-    coll: ct.Collector = field(default_factory=ct.Collector)
+    framerates: dict[str, float | None]
+    group: bool = False
+    colls: dict[str, ct.Collector] = field(default_factory=dict)
     state: str = "next"  # next | applying | settle | measure
+    phase: str = "trial"  # trial | orig (group: measuring each camera at its own settings first)
     t0: float = 0.0
-    applied: dict | None = None  # settings HOTVision has right now
-    last_seq: int = -1
+    applied: dict[str, dict] = field(default_factory=dict)  # settings HOTVision has right now, per camera
+    last_seq: dict[str, int] = field(default_factory=dict)
+    posts_left: int = 0
+    orig: tuple[float, dict[str, ct.Measure]] | None = None  # group: (mean score, per-camera measures)
+    last_ms: dict[str, ct.Measure] = field(default_factory=dict)  # per-camera measures of the last trial
+    first_ms: dict[str, ct.Measure] = field(default_factory=dict)
+
+    def __post_init__(self):
+        for c in self.cams:
+            self.colls.setdefault(c, ct.Collector())
+
+    @property
+    def name(self) -> str:
+        return "All cameras (same settings)" if self.group else self.cams[0]
 
 
 # ====================================================================== tab
@@ -340,7 +363,7 @@ class CamerasTab(QWidget):
         tv = QVBoxLayout(t)
         hint = QLabel(
             "Park the robot so each camera sees 2+ tags, robot disabled. Tries exposure, gamma, "
-            "contrast and brightness (about 25 s, all cameras at once) and keeps the best."
+            "contrast and brightness (about 20 s, all cameras at once) and keeps the best."
         )
         hint.setWordWrap(True)
         hint.setStyleSheet("color:#666;")
@@ -355,6 +378,22 @@ class CamerasTab(QWidget):
         for b in (self.b_tune, self.b_tune_all, self.b_stop):
             tb.addWidget(b)
         tv.addLayout(tb)
+        tb2 = QHBoxLayout()
+        self.b_tune_same = QPushButton("Tune all, same settings")
+        self.b_tune_same.setToolTip(
+            "One set of settings for every camera (for cameras of the same model): each try is sent to all "
+            "cameras and scored on all of them. Kept only if it beats each camera's own settings."
+        )
+        self.b_tune_same.clicked.connect(lambda: self.start_tuning(sorted(self.tiles), same=True))
+        self.b_restore = QPushButton("Restore from file…")
+        self.b_restore.setToolTip(
+            "Send a saved set of camera settings back. HOTWire saves every camera's settings to "
+            "<save folder>/<Jetson>/camera_settings/ before it changes anything."
+        )
+        self.b_restore.clicked.connect(self.restore_from_file)
+        tb2.addWidget(self.b_tune_same)
+        tb2.addWidget(self.b_restore)
+        tv.addLayout(tb2)
         self.tune_status = QLabel("")
         self.tune_status.setWordWrap(True)
         tv.addWidget(self.tune_status)
@@ -513,8 +552,8 @@ class CamerasTab(QWidget):
             self._confirmed_unknown = True
 
     def _set_solo(self, cam: str | None):
-        if self.runs and cam is not None:
-            return  # tuning needs every tuned camera's stream
+        if cam is not None and set(self.runs) - {cam}:
+            return  # tuning needs every tuned camera's stream (one camera alone is fine if it's the only one)
         self.solo = cam
         self.b_all.setVisible(cam is not None)
         for name, t in self.tiles.items():
@@ -725,16 +764,22 @@ class CamerasTab(QWidget):
         new = {k: float(sb.value()) for k, sb in self.spins.items()}
         s = self.ctx.settings
         pending = self.pending
+        backup = self._backup_needed(dev)
 
         def work(job):
-            cur = ct.parse_cameras(http_get_json(dev, s, "/api/cameras")).get(cam)
+            raw = http_get_json(dev, s, "/api/cameras")
+            note_b = self._write_backup(dev, raw, "before-apply") if backup else ""
+            cur = ct.parse_cameras(raw).get(cam)
             if cur is None:
                 raise RuntimeError(f"HOTVision doesn't know a camera named {cam}")
             pending.add(dev.name, cam, cur.settings)  # before the first change only
             http_post_json(dev, s, _settings_url(cam), new)
-            return pending.get(dev.name, cam)
+            return pending.get(dev.name, cam), note_b
 
-        def done(before):
+        def done(res):
+            before, note_b = res
+            if note_b:
+                self.ctx.log(f"Cameras: all camera settings saved to {note_b} before changing anything")
             self.owned.add(cam)
             rev = self.review.setdefault(cam, {})
             rev.update(before=before, after=new)
@@ -744,7 +789,20 @@ class CamerasTab(QWidget):
         Job(work).start(done, lambda e: QMessageBox.warning(self, "HOTVision", e))
 
     # ================================================================== tuning
-    def start_tuning(self, cams: list[str]):
+    def _unique_runs(self) -> list[CamRun]:
+        """self.runs maps each camera to its run; a 'same settings' run is shared by its cameras."""
+        seen: dict[int, CamRun] = {}
+        for r in self.runs.values():
+            seen.setdefault(id(r), r)
+        return list(seen.values())
+
+    def _drop_run(self, run: CamRun):
+        for c in run.cams:
+            if self.runs.get(c) is run:
+                self.runs.pop(c)
+
+    def start_tuning(self, cams: list[str], same: bool = False):
+        """Tune these cameras (each its own settings), or with same=True one set of settings for all of them."""
         cams = [c for c in cams if c]
         dev = self.device()
         if self.runs or not cams:
@@ -757,7 +815,9 @@ class CamerasTab(QWidget):
         if not self.ctx.nt.connected:
             QMessageBox.warning(self, "Tuning", "Robot NetworkTables isn't connected (tuning scores from NT).")
             return
-        self._set_solo(None)
+        # stay on the one camera you're looking at when that's the one being tuned
+        if self.solo is not None and set(cams) - {self.solo}:
+            self._set_solo(None)
         if not self.cb_streams.isChecked():
             self.cb_streams.setChecked(True)  # the picture measures come from the streams
             if not self.cb_streams.isChecked():
@@ -765,43 +825,58 @@ class CamerasTab(QWidget):
         self.tune_status.setText("Reading camera settings…")
         s = self.ctx.settings
         self._tune_dev = dev
+        backup = self._backup_needed(dev)
 
         def work(job):
-            info = ct.parse_cameras(http_get_json(dev, s, "/api/cameras"))
+            raw = http_get_json(dev, s, "/api/cameras")
+            note_b = self._write_backup(dev, raw, "before-tune") if backup else ""
+            info = ct.parse_cameras(raw)
             ranges, note = {}, ""
             try:
                 with sshconn.connect(dev, s) as conn:
                     ranges = jetson.read_v4l2_ranges(conn, {c: info[c].index for c in cams if c in info})
             except Exception as e:  # tuning still works with estimated ranges
                 note = str(e).splitlines()[0][:120]
-            return info, ranges, note
+            return info, ranges, note, note_b
 
         def done(res):
-            info, ranges, note = res
+            info, ranges, note, note_b = res
+            if note_b:
+                self.ctx.log(f"Cameras: all camera settings saved to {note_b} before changing anything")
             if note:
                 self.ctx.log(f"Cameras: couldn't read the cameras' setting ranges over SSH ({note}); estimating them")
             self.ranges.update(ranges)
+            found = []
             for cam in cams:
                 c = info.get(cam)
                 if c is None or not c.settings:
                     self.ctx.log(f"Cameras: {cam}: not found in HOTVision, skipped")
                     continue
                 self.pending.add(dev.name, cam, c.settings)  # saved BEFORE the first change
-                before = self.pending.get(dev.name, cam) or c.settings
                 self.owned.add(cam)
-                run = CamRun(cam, ct.TuneRun(c.settings, ranges.get(cam, {}), c.framerate))
-                run.applied = dict(run.tune.before)
-                self.runs[cam] = run
-                self.review[cam] = {"before": before}
+                self.review[cam] = {"before": self.pending.get(dev.name, cam) or c.settings}
                 if cam in self.tiles:
                     self.tiles[cam].before_image = None
-            if not self.runs:
+                found.append(c)
+            if not found:
                 self.tune_status.setText("Nothing to tune.")
                 return
-            self._fast_uid = self.ctx.nt.subscribe(
-                [f"{NT_ROOT}/{c}/" for c in self.runs], prefix=True, periodic=0.05
-            )
-            self.ctx.log(f"Cameras: tuning {', '.join(sorted(self.runs))}")
+            if same and len(found) > 1:
+                start = ct.common_start([c.settings for c in found])
+                rng = ct.common_ranges([ranges.get(c.name) or {} for c in found])
+                fr = min((c.framerate for c in found if c.framerate), default=None)
+                run = CamRun([c.name for c in found], ct.TuneRun(start, rng, fr), {c.name: c.framerate for c in found}, group=True)
+                run.applied = {c.name: dict(ct.tuned_settings(c.settings)) for c in found}
+                for c in found:
+                    self.runs[c.name] = run
+            else:
+                for c in found:
+                    run = CamRun([c.name], ct.TuneRun(c.settings, ranges.get(c.name, {}), c.framerate), {c.name: c.framerate})
+                    run.applied = {c.name: dict(run.tune.before)}
+                    self.runs[c.name] = run
+            self._fast_uid = self.ctx.nt.subscribe([f"{NT_ROOT}/{c}/" for c in self.runs], prefix=True, periodic=0.05)
+            what = "with the same settings" if same and len(found) > 1 else ""
+            self.ctx.log(f"Cameras: tuning {', '.join(sorted(self.runs))} {what}".rstrip())
             self.tune_timer.start()
             self._refresh_panel()
 
@@ -817,80 +892,154 @@ class CamerasTab(QWidget):
             return
         dev, s, nt = self._tune_dev, self.ctx.settings, self.ctx.nt
         now = time.monotonic()
-        for cam, run in list(self.runs.items()):
+        for run in self._unique_runs():
             if run.state == "next":
+                if run.group and run.orig is None and run.phase != "orig":
+                    run.phase = "orig"  # first measure every camera at its own settings
+                    run.state, run.t0 = "settle", now
+                    continue
+                run.phase = "trial"
                 trial = run.tune.next_trial()
                 if trial is None:
-                    self._finish(cam)
+                    self._finish(run)
                     continue
-                if trial == run.applied:
+                targets = [c for c in run.cams if run.applied.get(c) != trial]
+                if not targets:
                     run.state, run.t0 = "settle", now
-                else:
-                    run.state = "applying"
+                    continue
+                run.state, run.posts_left = "applying", len(targets)
+                for cam in targets:
 
-                    def ok(_res, run=run, trial=trial):
-                        if self.runs.get(run.cam) is run:
-                            run.applied = trial
+                    def ok(_res, run=run, cam=cam, trial=trial):
+                        if self.runs.get(cam) is not run:
+                            return
+                        run.applied[cam] = trial
+                        run.posts_left -= 1
+                        if run.posts_left <= 0:
                             run.state, run.t0 = "settle", time.monotonic()
 
-                    def bad(err, cam=cam):
-                        if cam in self.runs:
-                            self._run_failed(cam, err)
+                    def bad(err, run=run):
+                        if any(self.runs.get(c) is run for c in run.cams):
+                            self._run_failed(run, err)
 
-                    Job(lambda job, cam=cam, trial=trial: http_post_json(dev, s, _settings_url(cam), trial)).start(
-                        ok, bad
-                    )
+                    Job(lambda job, cam=cam, trial=trial: http_post_json(dev, s, _settings_url(cam), trial)).start(ok, bad)
             elif run.state == "settle" and now - run.t0 >= ct.SETTLE_S:
-                run.coll.reset()
-                tile = self.tiles.get(cam)
-                run.last_seq = tile.reader.st.image_seq if tile and tile.reader else -1
+                for cam in run.cams:
+                    run.colls[cam].reset()
+                    tile = self.tiles.get(cam)
+                    run.last_seq[cam] = tile.reader.st.image_seq if tile and tile.reader else -1
                 run.state, run.t0 = "measure", now
             elif run.state == "measure":
-                base = f"{NT_ROOT}/{cam}"
-                tags = nt.get(f"{base}/apriltag/num_tags")
-                if isinstance(tags, (int, float)):
-                    run.coll.add_tags(tags)
-                fps = nt.get(f"{base}/capture_fps")
-                if isinstance(fps, (int, float)):
-                    run.coll.add_fps(fps)
-                amb = nt.get(f"{base}/apriltag/ambiguity")
-                if nt.get(f"{base}/apriltag/has_pose") and isinstance(amb, (int, float)):
-                    run.coll.add_ambiguity(amb)
-                tile = self.tiles.get(cam)
-                st = tile.reader.st if tile and tile.reader else None
-                if st is not None and st.image_seq != run.last_seq:
-                    run.last_seq = st.image_seq
-                    run.coll.add_image(st.brightness, st.blown, st.crushed, st.contrast)
+                for cam in run.cams:
+                    self._sample(run, cam, nt)
                 if now - run.t0 >= ct.MEASURE_S:
-                    m = run.coll.result()
-                    first = run.tune.done_trials == 0
-                    run.tune.report(ct.score(m, run.tune.framerate), m)
-                    if first and tile is not None and tile.last_image is not None:
-                        tile.before_image = tile.last_image.copy()
+                    ms = {cam: run.colls[cam].result() for cam in run.cams}
+                    scores = [ct.score(ms[c], run.framerates.get(c)) for c in run.cams]
+                    sc = sum(scores) / len(scores)
                     run.state = "next"
+                    if run.phase == "orig":
+                        run.orig = (sc, ms)
+                        self._grab_before_images(run.cams)
+                        continue
+                    first = run.tune.done_trials == 0
+                    run.tune.report(sc, ms[run.cams[0]] if len(run.cams) == 1 else ct.mean_measure(list(ms.values())))
+                    run.last_ms = ms
+                    if first:
+                        run.first_ms = ms
+                        if not run.group:
+                            self._grab_before_images(run.cams)
         self._refresh_status()
         if int(now * 10) % 3 == 0:
             self._refresh_panel()
 
-    def _finish(self, cam: str):
-        run = self.runs.pop(cam)
+    def _sample(self, run: CamRun, cam: str, nt):
+        base = f"{NT_ROOT}/{cam}"
+        coll = run.colls[cam]
+        tags = nt.get(f"{base}/apriltag/num_tags")
+        if isinstance(tags, (int, float)):
+            coll.add_tags(tags)
+        fps = nt.get(f"{base}/capture_fps")
+        if isinstance(fps, (int, float)):
+            coll.add_fps(fps)
+        amb = nt.get(f"{base}/apriltag/ambiguity")
+        if nt.get(f"{base}/apriltag/has_pose") and isinstance(amb, (int, float)):
+            coll.add_ambiguity(amb)
+        tile = self.tiles.get(cam)
+        st = tile.reader.st if tile and tile.reader else None
+        if st is not None and st.image_seq != run.last_seq.get(cam, -1):
+            run.last_seq[cam] = st.image_seq
+            coll.add_image(st.brightness, st.blown, st.crushed, st.contrast)
+
+    def _grab_before_images(self, cams: list[str]):
+        for cam in cams:
+            tile = self.tiles.get(cam)
+            if tile is not None and tile.last_image is not None:
+                tile.before_image = tile.last_image.copy()
+
+    def _finish(self, run: CamRun):
+        self._drop_run(run)
         tune = run.tune
-        rev = self.review.setdefault(cam, {})
-        rev.update(
-            after=tune.best,
-            before_m=tune.before_measure,
-            after_m=tune.after_measure,
-            before_score=tune.before_score,
-            after_score=tune.after_score,
-        )
-        b, a = tune.before_measure, tune.after_measure
-        tags = f"tags {b.tags:.1f} → {a.tags:.1f}" if b and a else ""
-        self.ctx.log(f"Cameras: {cam} tuned ({_fmt_settings(tune.best)}) {tags}. Keep or Undo.")
-        if cam == self.selected:
-            self._fill_spins(tune.best)
+        if tune.no_effect:
+            names = ", ".join(ct.LABELS[k].lower() for k in tune.no_effect)
+            self.ctx.log(f"Cameras: {run.name}: changing {names} made no difference on this camera, left as it was")
+        undo: list[str] = []
+        if run.group:
+            orig_sc, orig_ms = run.orig or (None, {})
+            beaten = orig_sc is None or (tune.after_score or -1e9) >= orig_sc + ct.MIN_GAIN
+            if not beaten:
+                undo = list(run.cams)
+                self.ctx.log(
+                    "Cameras: same settings for all didn't clearly beat each camera's own settings: "
+                    "putting the old settings back"
+                )
+            else:
+                for cam in run.cams:
+                    rev = self.review.setdefault(cam, {})
+                    bm, am = orig_ms.get(cam), run.last_ms.get(cam)
+                    rev.update(
+                        after=tune.best,
+                        before_m=bm,
+                        after_m=am,
+                        before_score=ct.score(bm, run.framerates.get(cam)) if bm else None,
+                        after_score=ct.score(am, run.framerates.get(cam)) if am else None,
+                    )
+                tags = (
+                    f"tags {sum(m.tags for m in orig_ms.values()) / len(orig_ms):.1f} → {tune.after_measure.tags:.1f}"
+                    if orig_ms and tune.after_measure
+                    else ""
+                )
+                self.ctx.log(
+                    f"Cameras: all cameras tuned to the same settings ({_fmt_settings(tune.best)}) {tags}. Keep or Undo."
+                )
+        else:
+            cam = run.cams[0]
+            if tune.kept_before:
+                # nothing clearly better: the camera is back on its old settings, nothing to keep or undo
+                self.review.pop(cam, None)
+                dev = self.device() or self._tune_dev
+                if dev is not None:
+                    self.pending.remove(dev.name, cam)
+                self.owned.discard(cam)
+                self.ctx.log(f"Cameras: {cam}: no setting decoded clearly more tags, kept the old settings")
+            else:
+                rev = self.review.setdefault(cam, {})
+                rev.update(
+                    after=tune.best,
+                    before_m=tune.before_measure,
+                    after_m=tune.after_measure,
+                    before_score=tune.before_score,
+                    after_score=tune.after_score,
+                )
+                b, a = tune.before_measure, tune.after_measure
+                tags = f"tags {b.tags:.1f} → {a.tags:.1f}" if b and a else ""
+                self.ctx.log(f"Cameras: {cam} tuned ({_fmt_settings(tune.best)}) {tags}. Keep or Undo.")
+        if self.selected in run.cams:
+            self._fill_spins(tune.best if not undo else self.review.get(self.selected, {}).get("before", tune.best))
+        if undo:
+            self.undo(undo, quiet=True)
         if not self.runs:
             self._tuning_stopped()
-            self.ctx.notify.emit("HOTWire", "Camera tuning done: Keep or Undo")
+            self.ctx.notify.emit("HOTWire", "Camera tuning done")
         self._refresh_panel()
 
     def _tuning_stopped(self):
@@ -900,12 +1049,112 @@ class CamerasTab(QWidget):
             self._fast_uid = None
         self._refresh_status()
 
-    def _run_failed(self, cam: str, err: str):
-        self.runs.pop(cam, None)
-        self.ctx.log(f"Cameras: {cam}: tuning failed ({err.splitlines()[0][:120]}); putting the old settings back")
-        self.undo([cam], quiet=True)
+    def _run_failed(self, run: CamRun, err: str):
+        self._drop_run(run)
+        self.ctx.log(f"Cameras: {run.name}: tuning failed ({err.splitlines()[0][:120]}); putting the old settings back")
+        self.undo(list(run.cams), quiet=True)
         if not self.runs:
             self._tuning_stopped()
+
+    # ------------------------------------------------------------ backup / restore (whole camera config)
+    def _backup_dir(self, dev) -> Path:
+        return Path(self.ctx.settings.save_folder) / dev.name / "camera_settings"
+
+    def _backup_needed(self, dev) -> bool:
+        """A backup before the first change since the last Keep/Undo (nothing pending yet)."""
+        return not self.pending.cameras(dev.name)
+
+    def _write_backup(self, dev, api: dict, why: str) -> str:
+        """Every camera's full settings (HOTVision GET /api/cameras) to <save>/<device>/camera_settings/."""
+        d = self._backup_dir(dev)
+        d.mkdir(parents=True, exist_ok=True)
+        p = d / f"{datetime.now():%Y-%m-%d_%H-%M-%S}_{why}.json"
+        cams = {n: c.get("settings", {}) for n, c in (api or {}).items() if isinstance(c, dict)}
+        p.write_text(
+            json.dumps({"device": dev.name, "time": datetime.now().isoformat(timespec="seconds"), "cameras": cams}, indent=1),
+            encoding="utf-8",
+        )
+        return str(p)
+
+    def restore_from_file(self):
+        dev = self.device()
+        if dev is None or self.runs:
+            return
+        start = self._backup_dir(dev)
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Restore camera settings from a backup", str(start if start.exists() else self.ctx.settings.save_folder),
+            "Camera settings (*.json)",
+        )
+        if not path:
+            return
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+            saved = data.get("cameras", data) if isinstance(data, dict) else {}
+            saved = {n: s for n, s in saved.items() if isinstance(s, dict) and s}
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, "Restore", f"Can't read {path}: {e}")
+            return
+        if not saved:
+            QMessageBox.warning(self, "Restore", "No camera settings in that file.")
+            return
+        s = self.ctx.settings
+        Job(lambda job: http_get_json(dev, s, "/api/cameras")).start(
+            lambda now: self._confirm_restore(dev, Path(path), saved, now),
+            lambda e: QMessageBox.warning(self, "HOTVision", e),
+        )
+
+    def _confirm_restore(self, dev, path: Path, saved: dict, now_api: dict):
+        cams = [c for c in sorted(saved) if c in now_api]
+        if not cams:
+            QMessageBox.warning(self, "Restore", "None of the cameras in that file are in HOTVision now.")
+            return
+        keys = ct.TUNE_KEYS + ["gain"]
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Restore {path.name}")
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel(f"Send these settings to {len(cams)} camera(s)? (left: in the file, right: now)"))
+        tbl = QTableWidget(len(cams), len(keys))
+        tbl.setHorizontalHeaderLabels([ct.LABELS.get(k, k.capitalize()) for k in keys])
+        tbl.setVerticalHeaderLabels(cams)
+        tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        for r, cam in enumerate(cams):
+            cur = now_api[cam].get("settings", {})
+            for c, k in enumerate(keys):
+                a, b = saved[cam].get(k), cur.get(k)
+                it = QTableWidgetItem(f"{_v(a)}  ←  {_v(b)}" if a != b else _v(a))
+                if a != b:
+                    it.setForeground(QColor("#c73636"))
+                tbl.setItem(r, c, it)
+        tbl.resizeColumnsToContents()
+        lay.addWidget(tbl)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+        dlg.resize(760, 140 + 26 * len(cams))
+        if not dlg.exec() or not self._change_gate():
+            return
+        s = self.ctx.settings
+
+        def work(job):
+            backup = self._write_backup(dev, http_get_json(dev, s, "/api/cameras"), "before-restore")
+            for cam in cams:
+                http_post_json(dev, s, _settings_url(cam), saved[cam])
+            return backup
+
+        def done(backup):
+            for cam in cams:
+                self.pending.remove(dev.name, cam)
+                self.owned.discard(cam)
+                self.review.pop(cam, None)
+                if cam in self.tiles:
+                    self.tiles[cam].before_image = None
+            self.ctx.log(f"Cameras: settings from {path.name} sent to {', '.join(cams)} (previous ones saved to {backup})")
+            if self.selected in cams:
+                self._fill_spins(ct.tuned_settings(saved[self.selected]))
+            self._refresh_panel()
+
+        Job(work).start(done, lambda e: QMessageBox.warning(self, "HOTVision", e))
 
     def abort_tuning(self, reason: str):
         """Stop tuning; put the old settings back if HOTWire may still talk to the Jetson."""
@@ -1041,16 +1290,18 @@ class CamerasTab(QWidget):
         t.set_show_before(on)
 
     def _refresh_status(self):
-        lines = [f"{c}: {r.tune.progress}" for c, r in sorted(self.runs.items())]
+        lines = []
+        for r in sorted(self._unique_runs(), key=lambda r: r.name):
+            what = "measuring each camera's own settings" if r.phase == "orig" else r.tune.progress
+            lines.append(f"{r.name}: {what}")
         dev = self.device()
         waiting = set(self.review) | (set(self.pending.cameras(dev.name)) if dev else set())
         lines += [f"{c}: changed — Keep or Undo" for c in sorted(waiting - set(self.runs))]
         self.tune_status.setText("\n".join(lines))
         busy = bool(self.runs)
-        self.b_tune.setEnabled(not busy)
-        self.b_tune_all.setEnabled(not busy)
+        for b in (self.b_tune, self.b_tune_all, self.b_tune_same, self.b_restore, self.b_apply):
+            b.setEnabled(not busy)
         self.b_stop.setEnabled(busy)
-        self.b_apply.setEnabled(not busy)
 
     def _fit_compare(self):
         """Exactly as tall as its header plus every row, so it never needs its own scrollbar."""
@@ -1063,7 +1314,11 @@ class CamerasTab(QWidget):
         cam = self.selected
         run = self.runs.get(cam or "")
         rev = self.review.get(cam or "", {})
-        if run is not None:
+        if run is not None and run.group:
+            before, after = rev.get("before"), None
+            bm = run.orig[1].get(cam) if run.orig else None
+            am, bs, as_ = None, None, None
+        elif run is not None:
             before, after = run.tune.before, None
             bm, am = run.tune.before_measure, None
             bs, as_ = run.tune.before_score, None
@@ -1106,6 +1361,12 @@ def _num(d: dict | None, k: str) -> str:
         return ""
     v = d[k]
     return f"{v:.0f}" if float(v).is_integer() else f"{v:.1f}"
+
+
+def _v(x) -> str:
+    if x is None:
+        return "-"
+    return f"{x:.0f}" if isinstance(x, (int, float)) and float(x).is_integer() else str(x)
 
 
 def _fmt_settings(d: dict) -> str:

@@ -277,6 +277,7 @@ class SettingsTab(QWidget):
             w.currentIndexChanged.connect(self._check_dirty)
         for w in (self.del_after, self.match_only, self.start_min, self.snap_on_connect, self.copy_ds, self.sys_server):
             w.toggled.connect(self._check_dirty)
+        ctx.settings_changed.connect(self._sync_pit_config)
 
     # ------------------------------------------------------------ unsaved changes
     def _form_state(self) -> tuple:
@@ -313,6 +314,17 @@ class SettingsTab(QWidget):
             self._dirty = dirty
             self.unsaved.setVisible(dirty)
             self.dirty_changed.emit(dirty)
+
+    def _sync_pit_config(self):
+        """The Pit Test tab can pick the checks file: show it here too (unless you're editing that box)."""
+        s = self.ctx.settings
+        field = self.pit_config.text().strip()
+        if field != s.pit_config and field == self._saved_state[1]:
+            self.pit_config.setText(s.pit_config)
+            st = list(self._saved_state)
+            st[1] = s.pit_config
+            self._saved_state = tuple(st)
+            self._check_dirty()
 
     def undo(self):
         """Puts the form back to the saved settings."""

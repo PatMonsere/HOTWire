@@ -37,8 +37,12 @@ LABELS = {
     "contrast": "Contrast",
     "brightness": "Brightness",
 }
-SETTLE_S = 0.3  # after HOTVision confirms a change, wait this long before measuring
-MEASURE_S = 0.8  # then measure this long (about 80-100 frames at 100-120 fps)
+# Measured on the robot (BACK_RIGHT, Thriftiest, 2026-11-28): a change already shows in the first
+# frame after HOTVision answers the POST (the POST itself takes ~0.6 s); the tag count is steady
+# over 0.2 s windows (AprilTag detector at 45-75 fps). Picture brightness swings ~+-18 % on a
+# ~0.75 s cycle, so the picture measures get noisier below ~0.5 s (they're only limits/tie-breakers).
+SETTLE_S = 0.1  # after HOTVision confirms a change, wait this long before measuring (stream lag margin)
+MEASURE_S = 0.5  # then measure this long (20-35 AprilTag detector frames)
 
 # Picture limits (0..255 gray, fractions of the picture)
 BLOWN_MAX = 0.10  # more than 10 % nearly white = washed out (tag whites merge)
@@ -156,6 +160,71 @@ def picture_problem(m: Measure) -> str:
     return ""
 
 
+MIN_GAIN = 2.0  # score: the new settings must beat "before" by 0.2 tags per frame (or fix a bad picture)
+KEY_MIN_GAIN = 0.5  # score: one setting only moves when that's clearly better than its current value
+
+
+def no_effect(ms: list[Measure]) -> bool:
+    """True when trying very different values of one setting changed neither the picture, the
+    capture fps nor the tags (2026-11-28: the Thriftiest ignores exposure)."""
+    if len(ms) < 3 or any(m.mean is None for m in ms):
+        return False  # can't tell without the picture
+
+    def spread(vals):
+        vals = [v for v in vals if v is not None]
+        return max(vals) - min(vals) if len(vals) >= 2 else 0.0
+
+    return (
+        spread([m.mean for m in ms]) < 6.0
+        and spread([m.contrast for m in ms]) < 6.0
+        and spread([m.blown for m in ms]) < 0.05
+        and spread([m.crushed for m in ms]) < 0.05
+        and spread([m.fps for m in ms]) < 3.0
+        and spread([m.tags for m in ms]) < 0.2
+    )
+
+
+def mean_measure(ms: list[Measure]) -> Measure:
+    """Average of several cameras' measures (for 'same settings on all cameras')."""
+
+    def avg(vals):
+        vals = [v for v in vals if v is not None]
+        return sum(vals) / len(vals) if vals else None
+
+    return Measure(
+        tags=avg([m.tags for m in ms]) or 0.0,
+        tag_samples=sum(m.tag_samples for m in ms),
+        fps=avg([m.fps for m in ms]),
+        ambiguity=avg([m.ambiguity for m in ms]),
+        mean=avg([m.mean for m in ms]),
+        blown=avg([m.blown for m in ms]),
+        crushed=avg([m.crushed for m in ms]),
+        contrast=avg([m.contrast for m in ms]),
+    )
+
+
+def common_start(befores: list[dict[str, float]]) -> dict[str, float]:
+    """One starting point for tuning several cameras to the same settings: the median of each setting."""
+    out = {}
+    for k in TUNE_KEYS:
+        vals = sorted(b[k] for b in befores if k in b)
+        if vals:
+            out[k] = float(vals[len(vals) // 2])
+    return out
+
+
+def common_ranges(ranges: list[dict[str, Range]]) -> dict[str, Range]:
+    """The values every camera accepts (overlap of their ranges)."""
+    out: dict[str, Range] = {}
+    for k in TUNE_KEYS:
+        rs = [r[k] for r in ranges if k in r]
+        if rs:
+            lo, hi = max(r[0] for r in rs), min(r[1] for r in rs)
+            if hi > lo:
+                out[k] = (lo, hi, max(r[2] for r in rs))
+    return out
+
+
 def score(m: Measure, target_fps: float | None) -> float:
     """Higher is better. Tags first; losing capture fps or a bad picture costs a lot."""
     s = 10.0 * m.tags
@@ -204,6 +273,8 @@ class TuneRun:
         self.after_measure: Measure | None = None
         self.before_score: float | None = None
         self.after_score: float | None = None
+        self.kept_before = False  # True: nothing beat "before" clearly, so the old settings stay
+        self.no_effect: list[str] = []  # settings that changed nothing on this camera (skipped)
         self._gen = self._search()
         self._pending: dict | None = None
         self._started = False
@@ -252,6 +323,7 @@ class TuneRun:
             rng = self.ranges[key]
             lo, hi, _ = rng
             results: dict[float, float] = {cur[key]: best_sc}
+            measures: dict[float, Measure] = {cur[key]: m}
 
             def trial(v):
                 v = _snap(v, rng)
@@ -270,8 +342,12 @@ class TuneRun:
             for v in coarse:
                 v, t = trial(v)
                 if t is not None:
-                    s, _ = yield t
-                    results[v] = s
+                    s, mv = yield t
+                    results[v], measures[v] = s, mv
+            # a setting that changes nothing (the Thriftiest ignores exposure): leave it alone
+            if no_effect(list(measures.values())):
+                self.no_effect.append(key)
+                continue
             # refine around the best: halfway to its neighbours
             if key != "brightness":
                 vals = sorted(results)
@@ -281,12 +357,18 @@ class TuneRun:
                     if 0 <= j < len(vals):
                         v, t = trial((bv + vals[j]) / 2)
                         if t is not None:
-                            s, _ = yield t
-                            results[v] = s
+                            s, mv = yield t
+                            results[v], measures[v] = s, mv
+            # only move away from the current value when it's clearly better (noise isn't a reason)
             bv = max(results, key=results.get)
-            cur[key] = bv
-            best_sc = results[bv]
+            if results[bv] >= results[cur[key]] + KEY_MIN_GAIN:
+                cur[key] = bv
+                best_sc, m = results[bv], measures[bv]
         self.key = ""
+        # keep the old settings unless the new ones decode clearly more tags (or fix a bad picture)
+        if cur != self.before and best_sc < self.before_score + MIN_GAIN:
+            cur = dict(self.before)
+        self.kept_before = cur == self.before
         self.best = dict(cur)
         # final: apply the best settings and measure them (the "after")
         sc, m = yield dict(cur)

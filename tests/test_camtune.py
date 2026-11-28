@@ -85,6 +85,55 @@ def test_already_good_settings_stay_good():
     assert ct.picture_problem(run.after_measure) == ""
 
 
+def run_model(start, tags_fn, picture_fn, fps=120.0):
+    ranges = {k: (lo, hi, 1.0) for k, (lo, hi) in FAKE_RANGES.items()}
+    run = ct.TuneRun(start, ranges, framerate=120)
+    trials = 0
+    while (t := run.next_trial()) is not None:
+        trials += 1
+        c = ct.Collector()
+        for _ in range(8):
+            c.add_tags(tags_fn(t))
+            c.add_fps(fps)
+        c.add_image(*picture_fn(t))
+        m = c.result()
+        run.report(ct.score(m, 120), m)
+    return run, trials
+
+
+def test_nothing_clearly_better_keeps_the_old_settings():
+    """Tags don't change with any setting (already saturated): the old settings stay, even if a
+    tie-breaker (picture brightness) slightly prefers something else."""
+    start = {"exposure_time_absolute": 60.0, "gamma": 170.0, "contrast": 32.0, "brightness": 20.0}
+    run, _ = run_model(start, lambda s: 4.0, picture)
+    assert run.kept_before and run.best == start
+
+
+def test_a_setting_that_does_nothing_is_skipped():
+    """The Thriftiest ignored exposure on 2026-11-28: the picture and tags don't follow it."""
+    start = {"exposure_time_absolute": 60.0, "gamma": 120.0, "contrast": 10.0, "brightness": 20.0}
+
+    def no_exposure(s):
+        return picture({**s, "exposure_time_absolute": 60.0})
+
+    run, trials = run_model(start, lambda s: fake_tags({**s, "exposure_time_absolute": 60.0}), no_exposure)
+    assert run.no_effect == ["exposure_time_absolute"]
+    assert run.best["exposure_time_absolute"] == 60.0  # left as it was
+    assert run.best["contrast"] > 10.0  # the other settings were still tuned
+    assert trials < run.total
+
+
+def test_same_settings_helpers():
+    a = {"exposure_time_absolute": 10.0, "gamma": 100.0, "contrast": 10.0, "brightness": 0.0}
+    b = {"exposure_time_absolute": 60.0, "gamma": 170.0, "contrast": 32.0, "brightness": -10.0}
+    c = {"exposure_time_absolute": 90.0, "gamma": 150.0, "contrast": 20.0, "brightness": 5.0}
+    assert ct.common_start([a, b, c]) == {"exposure_time_absolute": 60.0, "gamma": 150.0, "contrast": 20.0, "brightness": 0.0}
+    r = ct.common_ranges([{"gamma": (64, 300, 1)}, {"gamma": (100, 300, 1)}])
+    assert r["gamma"] == (100, 300, 1)
+    m = ct.mean_measure([ct.Measure(tags=2, mean=100), ct.Measure(tags=4, mean=None)])
+    assert m.tags == 3 and m.mean == 100
+
+
 def test_picture_limits_beat_tag_count():
     good = ct.Measure(tags=2.0, fps=119, mean=110, blown=0.01, crushed=0.05, contrast=150)
     washed = ct.Measure(tags=2.5, fps=119, mean=230, blown=0.4, crushed=0.0, contrast=40)

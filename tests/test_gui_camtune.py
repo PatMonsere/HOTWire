@@ -121,6 +121,49 @@ def test_camera_tuning_end_to_end(tmp_path, monkeypatch):
         assert any("wasn't" in str(q) or "closed before" in str(q) for q in asked), asked
         assert cam_settings("FRONT") == left_start
 
+        # ---- a backup of every camera was saved before the first change
+        backups = sorted((tmp_path / "save" / "Jetson" / "camera_settings").glob("*_before-tune.json"))
+        assert backups, "no backup file before tuning"
+        import json as _json
+
+        first_backup = _json.loads(backups[0].read_text())
+        assert set(first_backup["cameras"]) == {"LEFT", "FRONT", "BACK_LEFT", "BACK_RIGHT"}
+        assert ct.tuned_settings(first_backup["cameras"]["BACK_RIGHT"]) == start
+
+        # ---- "Tune this camera" with one camera shown alone stays on that camera
+        cams._set_solo("FRONT")
+        cams._select("FRONT")
+        cams.start_tuning(["FRONT"])
+        assert spin(5, lambda: bool(cams.runs))
+        assert cams.solo == "FRONT"
+        assert spin(60, lambda: not cams.runs), cams.tune_status.text()
+        assert cams.solo == "FRONT"
+        cams.undo(["FRONT"])
+        assert spin(5, lambda: "FRONT" not in cams.pending.cameras("Jetson"))
+        cams._set_solo(None)
+
+        # ---- "Tune all, same settings": one set of settings on every camera
+        cams.start_tuning(sorted(cams.tiles), same=True)
+        assert spin(5, lambda: bool(cams.runs))
+        assert len(cams._unique_runs()) == 1 and cams._unique_runs()[0].group
+        assert spin(90, lambda: not cams.runs), cams.tune_status.text()
+        assert not errors, errors
+        now = {c: cam_settings(c) for c in ("LEFT", "FRONT", "BACK_LEFT", "BACK_RIGHT")}
+        assert len({tuple(sorted(v.items())) for v in now.values()}) == 1, now  # all the same
+        assert set(cams.pending.cameras("Jetson")) == {"LEFT", "FRONT", "BACK_LEFT", "BACK_RIGHT"}
+        cams.keep(cams._changed_cams())
+        assert not cams.pending.cameras("Jetson")
+
+        # ---- Restore from file: put the first backup back on every camera
+        from PySide6.QtWidgets import QDialog, QFileDialog
+
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **k: (str(backups[0]), ""))
+        monkeypatch.setattr(QDialog, "exec", lambda self: 1)
+        cams.restore_from_file()
+        want = {c: ct.tuned_settings(first_backup["cameras"][c]) for c in first_backup["cameras"]}
+        assert spin(15, lambda: all(cam_settings(c) == v for c, v in want.items())), {c: cam_settings(c) for c in want}
+        assert list((tmp_path / "save" / "Jetson" / "camera_settings").glob("*_before-restore.json"))
+
         # ---- quitting puts back settings that weren't kept
         cams._select("BACK_LEFT")
         cams.spins["exposure_time_absolute"].setValue(40)

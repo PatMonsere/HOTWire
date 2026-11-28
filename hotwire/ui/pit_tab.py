@@ -47,6 +47,23 @@ LIVE_GRACE_S = 0.5  # live: grade a check this long after its window ends (NT da
 NUMERIC_TYPES = {"double", "float", "int", "boolean"}
 
 
+def config_description(path: Path) -> str:
+    """The checks file's first comment line ('# HOT 67 pit test checks for the 2027 robot ...'), shortened."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            for _ in range(5):
+                line = f.readline()
+                if not line:
+                    break
+                line = line.strip()
+                if line.startswith("#") and line.strip("# "):
+                    text = line.lstrip("# ").rstrip(".")
+                    return text if len(text) <= 90 else text[:87] + "…"
+    except OSError:
+        pass
+    return ""
+
+
 class PitTab(QWidget):
     def __init__(self, ctx):
         super().__init__()
@@ -57,8 +74,17 @@ class PitTab(QWidget):
         self.results: list[an.CheckResult] = []
         self.rec_source = ""
 
-        # --- config row
+        # --- config row: pick the checks file right here (recent files + Browse), not only in Settings
         cfg_row = QHBoxLayout()
+        cfg_row.addWidget(QLabel("Checks file:"))
+        self.cfg_combo = QComboBox()
+        self.cfg_combo.setMinimumWidth(320)
+        self.cfg_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.cfg_combo.activated.connect(self._cfg_picked)
+        cfg_row.addWidget(self.cfg_combo)
+        b_browse = QPushButton("Browse…")
+        b_browse.clicked.connect(self._browse_config)
+        cfg_row.addWidget(b_browse)
         self.cfg_label = QLabel()
         self.cfg_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         cfg_row.addWidget(self.cfg_label, 1)
@@ -69,6 +95,11 @@ class PitTab(QWidget):
         self.errors = QLabel()
         self.errors.setWordWrap(True)
         self.errors.setStyleSheet("color:#c73636;")
+        # "wrong checks file?" hint: shown when no check finds its signals in a recording
+        self.hint = QLabel()
+        self.hint.setWordWrap(True)
+        self.hint.setStyleSheet("color:#d08b00; font-weight:600;")
+        self.hint.hide()
 
         # --- action row
         act = QHBoxLayout()
@@ -123,6 +154,7 @@ class PitTab(QWidget):
         lay = QVBoxLayout(self)
         lay.addLayout(cfg_row)
         lay.addWidget(self.errors)
+        lay.addWidget(self.hint)
         lay.addLayout(act)
         lay.addWidget(self.step_label)
         lay.addWidget(self.rec_label)
@@ -139,16 +171,60 @@ class PitTab(QWidget):
 
     def load_config(self):
         p = self.cfg_path()
+        self._fill_cfg_combo(p)
         if not p.exists():
             self.cfg = None
-            self.cfg_label.setText(f"Checks file: {p}  (not found)")
+            self.cfg_label.setText("(not found)")
             self.errors.setText("No checks file yet. Click 'Edit checks…' to start from the example.")
             return
         self.cfg = pc.load(p)
-        self.cfg_label.setText(f"Checks file: {p}  ({len(self.cfg.checks)} checks, {len(self.cfg.signals)} signals)")
+        desc = config_description(p)
+        self.cfg_label.setText(
+            f"{len(self.cfg.checks)} checks, {len(self.cfg.signals)} signals" + (f"  ·  <i>{desc}</i>" if desc else "")
+        )
+        self.cfg_label.setToolTip(str(p))
         self.errors.setText("\n".join(self.cfg.errors[:12]))
+        self.hint.hide()
         if self.rec:
             self.run_analysis(final=self.recorder is None)
+
+    # -- choosing the checks file on this tab (saved to Settings → Pit checks file)
+    def _fill_cfg_combo(self, current: Path):
+        s = self.ctx.settings
+        paths = [str(current)] + [p for p in s.pit_recent if Path(p) != current and Path(p).exists()]
+        self.cfg_combo.blockSignals(True)
+        self.cfg_combo.clear()
+        for p in paths[:8]:
+            self.cfg_combo.addItem(Path(p).name, p)
+            self.cfg_combo.setItemData(self.cfg_combo.count() - 1, p, Qt.ItemDataRole.ToolTipRole)
+        self.cfg_combo.setCurrentIndex(0)
+        self.cfg_combo.blockSignals(False)
+
+    def _cfg_picked(self, i: int):
+        p = self.cfg_combo.itemData(i)
+        if p and Path(p) != self.cfg_path():
+            self.use_config(Path(p))
+
+    def _browse_config(self):
+        start = str(self.cfg_path().parent if self.cfg_path().parent.exists() else self.ctx.settings.save_folder)
+        path, _ = QFileDialog.getOpenFileName(self, "Choose a pit checks file", start, "Pit checks (*.yaml *.yml)")
+        if path:
+            self.use_config(Path(path))
+
+    def use_config(self, path: Path):
+        """Use this checks file from now on (saved like Settings → Pit checks file, remembered as recent)."""
+        if self.recorder is not None:
+            QMessageBox.information(self, "Recording", "Stop the recording first, then change the checks file.")
+            self._fill_cfg_combo(self.cfg_path())
+            return
+        s = self.ctx.settings
+        old = str(self.cfg_path())
+        s.pit_config = str(path)
+        s.pit_recent = [str(path), old] + [p for p in s.pit_recent if p not in (str(path), old)]
+        s.pit_recent = s.pit_recent[:8]
+        s.save()
+        self.ctx.log(f"Pit Test: checks file {path}")
+        self.ctx.settings_changed.emit()  # reloads this tab and refreshes the Settings tab
 
     def edit_config(self):
         p = self.cfg_path()
@@ -328,10 +404,33 @@ class PitTab(QWidget):
             return
         self.results = an.analyze(self.cfg, self.rec, data_end=data_end, final=final, grace=LIVE_GRACE_S)
         self._fill_tree()
+        self._wrong_file_hint(final)
         overall = an.worst(r.status if r.status != "missing" else "fail" for r in self.results) if final else ""
         txt = an.summary(self.results)
         self.summary.setText((f"{overall.upper()}  ·  " if overall else "") + txt)
         self.summary.setStyleSheet(f"color:{status_color(overall or 'running').name()};")
+
+    def _wrong_file_hint(self, final: bool):
+        """No check found its signals: most likely the checks file is for another robot."""
+        msg = ""
+        if self.cfg is not None and self.rec and self.results:
+            topics = [t for t in self.cfg.all_topics() if t != self.step_topic()]
+            has_data = any(self.rec.get(t) for t in topics)
+            long_enough = final or self._rec_seconds() >= 10.0
+            if long_enough and not has_data and all(r.status in ("missing", "waiting") for r in self.results):
+                desc = config_description(self.cfg_path())
+                msg = (
+                    "⚠ None of this file's signals are in the recording. Wrong checks file?"
+                    + (f" This one is: {desc}." if desc else "")
+                    + " Pick another file above (or Browse…)."
+                )
+        self.hint.setText(msg)
+        self.hint.setVisible(bool(msg))
+
+    def _rec_seconds(self) -> float:
+        if self.recorder is None:
+            return 0.0
+        return self.recorder.now() - self.recorder.t_start_us / 1e6
 
     def _fill_tree(self):
         cur = self.tree.currentItem()

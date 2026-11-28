@@ -94,6 +94,7 @@ class Settings:
     in_use_seconds: int = 60  # a robot file modified this recently is "in use"
     start_minimized: bool = False  # minimized to the taskbar; closing the window quits
     pit_config: str = ""  # "" = <save_folder>/pit_checks.yaml
+    pit_recent: list[str] = field(default_factory=list)  # checks files picked on the Pit Test tab, newest first
     key_path: str = str(Path.home() / ".ssh" / "id_ed25519")
     nt_device: str = "SystemCore"  # NetworkTables server = this device's hosts
     nt_port: int = 5810
@@ -103,8 +104,8 @@ class Settings:
     # Battery voltage shown in the header. The robot must publish it, e.g.
     # RobotController.getBatteryVoltage() to /HOT/Robot/BatteryVoltage.
     battery_topic: str = "/HOT/Robot/BatteryVoltage"
-    battery_warn_v: float = 12.3  # yellow below this (resting voltage)
-    battery_low_v: float = 12.0  # red below this: swap the battery
+    battery_warn_v: float = 11.5  # yellow below this (green from here up)
+    battery_low_v: float = 11.0  # red below this: swap the battery
     jetson_snapshot_on_connect: bool = False
     # Copy the Driver Station's own logs (console, errors, alerts) next to the robot logs.
     copy_ds_logs: bool = True
@@ -148,6 +149,10 @@ class Settings:
                 s.devices = [Device.from_dict(d) for d in v]
             elif k in cls.__dataclass_fields__:
                 setattr(s, k, v)
+        # 0.5.3: the old battery color defaults (yellow < 12.3 V, red < 12.0 V) showed a healthy
+        # battery yellow. Saved files still have them: move them to the new defaults.
+        if (s.battery_warn_v, s.battery_low_v) == (12.3, 12.0):
+            s.battery_warn_v, s.battery_low_v = 11.5, 11.0
         return s
 
     def save(self) -> None:
