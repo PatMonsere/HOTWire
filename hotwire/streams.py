@@ -147,6 +147,24 @@ class StreamReader(QObject):
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.st = StreamStats()
+        # At most ONE frame waits for the UI at a time: a new frame is only sent after the UI
+        # called frame_shown() for the last one; frames in between are dropped. Without this,
+        # frames queued up faster than the UI could draw them (4 cameras x 30 fps, big tiles)
+        # and HOTWire grew to 51 GB and took the laptop down (2026-11-28).
+        self._frame_sent_at = 0.0  # 0 = the UI has shown the last frame
+        self.frames_dropped = 0
+
+    def frame_shown(self) -> None:
+        """The UI drew the last frame: the next one may be sent."""
+        self._frame_sent_at = 0.0
+
+    def _may_send_frame(self, now: float) -> bool:
+        # the 1 s timeout keeps the picture going if a frame_shown() call ever gets lost
+        if self._frame_sent_at and now - self._frame_sent_at < 1.0:
+            self.frames_dropped += 1
+            return False
+        self._frame_sent_at = now
+        return True
 
     def start(self):
         self._stop.clear()
@@ -225,7 +243,8 @@ class StreamReader(QObject):
                         else:
                             same_since = None
                         prev = g
-                    self.frame.emit(img)
+                    if self._may_send_frame(now):
+                        self.frame.emit(img)
                 if now - last_emit >= 0.5:
                     last_emit = now
                     times = [t for t in times if now - t < 2.0]

@@ -4,4 +4,4 @@ Pulls robot logs, sets up SSH keys, runs pit test checks and shows the
 Jetson camera streams. See AGENTS.md for an overview of the code.
 """
 
-__version__ = "0.5.1"
+__version__ = "0.5.2"

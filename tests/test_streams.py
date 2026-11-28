@@ -68,7 +68,7 @@ def run_reader(port, frozen, seconds):
     r = StreamReader(dev, Settings(), "LEFT", "apriltag")
     frames = []
     stats = []
-    r.frame.connect(frames.append)
+    r.frame.connect(lambda img: (frames.append(img), r.frame_shown()))  # like a camera tile
     r.stats.connect(lambda st: stats.append((st.fps, st.frozen, st.stalled, st.brightness)))
     r.start()
     t = time.time()
@@ -85,6 +85,34 @@ def test_live_stream():
     assert len(frames) > 40
     fps, frozen, stalled, bright = stats[-1]
     assert 20 < fps < 40 and not frozen and not stalled and 60 < bright < 140
+
+
+def test_slow_ui_drops_frames_instead_of_queueing():
+    """The UI doesn't run for 3 s (busy, or the window in the background): frames must be dropped,
+    not queued. Before 2026-11-28 they queued up and HOTWire grew to 51 GB."""
+    app = QApplication.instance() or QApplication([])
+    stop = threading.Event()
+    threading.Thread(target=serve, args=(15832, False, stop), daemon=True).start()
+    time.sleep(0.3)
+    dev = Device("Jetson", "jetson", "hotros", [HostEntry("127.0.0.1")], web_port=15832)
+    r = StreamReader(dev, Settings(), "LEFT", "apriltag")
+    frames = []
+    r.frame.connect(lambda img: (frames.append(img), r.frame_shown()))
+    r.start()
+    try:
+        time.sleep(3.0)  # the UI thread is blocked: nothing is delivered or shown
+        app.processEvents()  # now everything that was queued arrives at once
+        queued = len(frames)
+        assert queued <= 4, f"{queued} frames were waiting for the UI (should be ~1 per second at most)"
+        assert r.frames_dropped > 50
+        t = time.time()
+        while time.time() - t < 1.0:  # UI running again: the picture keeps going at full rate
+            app.processEvents()
+            time.sleep(0.01)
+        assert len(frames) - queued > 15
+    finally:
+        r.stop()
+        stop.set()
 
 
 def test_frozen_stream_detected():

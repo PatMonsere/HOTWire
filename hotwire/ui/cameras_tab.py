@@ -129,6 +129,8 @@ class Tile(QFrame):
                 self.aspect_changed.emit()  # the tab re-fits every tile
         if not self.show_before:
             self._draw(img)
+        if self.reader is not None:
+            self.reader.frame_shown()  # the reader may send the next frame (at most one waits)
 
     def set_show_before(self, on: bool) -> None:
         self.show_before = on and self.before_image is not None
