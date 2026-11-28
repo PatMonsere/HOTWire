@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSlider,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -302,13 +303,26 @@ class CamerasTab(QWidget):
 
         g = QGroupBox("Settings")
         f = QFormLayout(g)
+        # a slider plus a small number box (no up/down arrows) per setting; they follow each other.
+        # Nothing is sent to the camera until Apply.
         self.spins: dict[str, QSpinBox] = {}
+        self.sliders: dict[str, QSlider] = {}
         for k in ct.TUNE_KEYS:
+            sl = QSlider(Qt.Orientation.Horizontal)
             sb = QSpinBox()
-            sb.setRange(-100000, 100000)
+            sb.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+            sb.setAlignment(Qt.AlignmentFlag.AlignRight)
+            sb.setFixedWidth(64)
             sb.setKeyboardTracking(False)
-            self.spins[k] = sb
-            f.addRow(ct.LABELS[k] + ":", sb)
+            for w_ in (sl, sb):
+                w_.setRange(-100000, 100000)
+            sl.valueChanged.connect(sb.setValue)
+            sb.valueChanged.connect(sl.setValue)
+            self.spins[k], self.sliders[k] = sb, sl
+            row_ = QHBoxLayout()
+            row_.addWidget(sl, 1)
+            row_.addWidget(sb)
+            f.addRow(ct.LABELS[k] + ":", row_)
         br = QHBoxLayout()
         self.b_read = QPushButton("Read from camera")
         self.b_read.clicked.connect(self.read_settings)
@@ -349,7 +363,10 @@ class CamerasTab(QWidget):
         self.compare.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.compare.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.compare.verticalHeader().setDefaultSectionSize(20)
-        self.compare.setMinimumHeight(22 + 13 * 20)  # every row visible (the panel scrolls if needed)
+        self.compare.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+        # no scrollbars of its own: the table is sized to show every row (_fit_compare)
+        self.compare.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.compare.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         tv.addWidget(self.compare, 1)
 
         kb = QHBoxLayout()
@@ -635,12 +652,19 @@ class CamerasTab(QWidget):
 
     # ================================================================== settings (manual)
     def _fill_spins(self, settings: dict):
+        """Show these settings; slider ranges are the camera's real ones (v4l2-ctl), else estimated."""
         for k, sb in self.spins.items():
-            rng = self.ranges.get(self.selected or "", {}).get(k)
-            if rng:
-                sb.setRange(int(rng[0]), int(rng[1]))
-            if k in settings:
-                sb.setValue(int(round(settings[k])))
+            cur = float(settings.get(k, sb.value()))
+            lo, hi, step = self.ranges.get(self.selected or "", {}).get(k) or ct.fallback_range(k, cur)
+            lo, hi = int(math.floor(min(lo, cur))), int(math.ceil(max(hi, cur)))
+            for w_ in (sb, self.sliders[k]):
+                w_.blockSignals(True)
+                w_.setRange(lo, hi)
+                w_.setValue(int(round(cur)))
+                w_.blockSignals(False)
+            self.sliders[k].setSingleStep(max(1, int(step)))
+            self.sliders[k].setPageStep(max(1, (hi - lo) // 20))
+            self.sliders[k].setToolTip(f"{lo} .. {hi}")
 
     def _change_gate(self) -> bool:
         """Settings changes: robot disabled, no FMS, no lock (asks if the state is unknown)."""
@@ -667,16 +691,30 @@ class CamerasTab(QWidget):
         if not self.ctx.gate(manual=True, transfer=False).allowed:
             return
 
-        def done(info):
+        s = self.ctx.settings
+        need_ranges = cam not in self.ranges
+
+        def work(job):
+            info = ct.parse_cameras(http_get_json(dev, s, "/api/cameras"))
+            ranges = {}
+            if need_ranges and cam in info:
+                try:  # the camera's real slider ranges (read-only); estimated if SSH fails
+                    with sshconn.connect(dev, s) as conn:
+                        ranges = jetson.read_v4l2_ranges(conn, {cam: info[cam].index})
+                except Exception:
+                    pass
+            return info, ranges
+
+        def done(res):
+            info, ranges = res
+            self.ranges.update(ranges)
             c = info.get(cam)
             if c is None:
                 QMessageBox.warning(self, "Camera", f"HOTVision doesn't know a camera named {cam}.")
                 return
             self._fill_spins(c.settings)
 
-        Job(lambda job: ct.parse_cameras(http_get_json(dev, self.ctx.settings, "/api/cameras"))).start(
-            done, lambda e: QMessageBox.warning(self, "HOTVision", e)
-        )
+        Job(work).start(done, lambda e: QMessageBox.warning(self, "HOTVision", e))
 
     def apply_settings(self):
         dev, cam = self.device(), self.selected
@@ -1012,6 +1050,12 @@ class CamerasTab(QWidget):
         self.b_stop.setEnabled(busy)
         self.b_apply.setEnabled(not busy)
 
+    def _fit_compare(self):
+        """Exactly as tall as its header plus every row, so it never needs its own scrollbar."""
+        t = self.compare
+        h = t.horizontalHeader().sizeHint().height() + t.rowCount() * t.verticalHeader().defaultSectionSize()
+        t.setFixedHeight(h + 2 * t.frameWidth() + 2)
+
     def _refresh_panel(self):
         self._refresh_status()
         cam = self.selected
@@ -1040,7 +1084,9 @@ class CamerasTab(QWidget):
         ):
             rows.append((label, fn(bm) if bm else "", fn(am) if am else ""))
         rows.append(("Score", "" if bs is None else f"{bs:.1f}", "" if as_ is None else f"{as_:.1f}"))
-        self.compare.setRowCount(len(rows))
+        if self.compare.rowCount() != len(rows):
+            self.compare.setRowCount(len(rows))
+            self._fit_compare()
         self.compare.setVerticalHeaderLabels([r[0] for r in rows])
         for i, (_, b, a) in enumerate(rows):
             self.compare.setItem(i, 0, QTableWidgetItem(b))
