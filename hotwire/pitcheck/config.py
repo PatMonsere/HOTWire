@@ -30,6 +30,11 @@ Expectation keys (per signal):
     settle_to    target; must get within `tolerance` and stay there, within `within` seconds
     overshoot_max  % past settle_to/final target (relative to the size of the move)
     min / max    every value in the window must be >= min / <= max
+    mah_max      charge drawn over the window, for a CURRENT signal (amps): integral of the
+                 current, in mAh, must be <= this. More than usual for the same move often
+                 means friction or binding.
+    rise_max     how much a COUNTER signal grows over the window (last - first), e.g. the
+                 robot's Energy/Intake amp-hour meter; must be <= this
 """
 
 from __future__ import annotations
@@ -43,6 +48,8 @@ from ruamel.yaml import YAML
 from hotwire.nt4 import norm
 
 EXPECT_KEYS = {
+    "mah_max",
+    "rise_max",
     "peak_max",
     "peak_min",
     "steady",

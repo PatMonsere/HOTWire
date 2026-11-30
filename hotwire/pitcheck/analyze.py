@@ -140,6 +140,12 @@ def _metrics(cfg: PitConfig, alias: str, spec: dict, vals: np.ndarray, t0: float
         if st != "pass" and not complete:
             st = "pending"
         out.append(Metric(alias, "peak", peak, f">= {spec['peak_min']:g}", st))
+    if "mah_max" in spec:  # charge drawn (current signal): grows during the window, so a breach fails at once
+        mah = float(np.sum(vals) * DT / 3.6)  # A * s -> mAh
+        out.append(Metric(alias, "charge mAh", mah, f"<= {spec['mah_max']:g}", _upper(mah, spec["mah_max"], m)))
+    if "rise_max" in spec:  # counter signal (e.g. Energy/<part> Ah): how much it grew
+        rise = float(vals[-1] - vals[0])
+        out.append(Metric(alias, "rise", rise, f"<= {spec['rise_max']:g}", _upper(rise, spec["rise_max"], m)))
     if "min" in spec:
         lo = float(np.min(vals))
         out.append(Metric(alias, "min", lo, f">= {spec['min']:g}", _lower(lo, spec["min"], m)))
@@ -305,6 +311,12 @@ def learn(cfg: PitConfig, rec: Recording) -> list[Suggestion]:
                 add("peak_max", _nice(peak * 1.5), f"peak {peak:.3g}")
             if "peak_min" in keys:
                 add("peak_min", _nice(peak * 0.5), f"peak {peak:.3g}")
+            if "mah_max" in keys:
+                mah = float(np.sum(vals) * DT / 3.6)
+                add("mah_max", _nice(max(mah, 1e-6) * 1.5), f"charge {mah:.3g} mAh")
+            if "rise_max" in keys:
+                rise = float(vals[-1] - vals[0])
+                add("rise_max", _nice(max(rise, 1e-9) * 1.5), f"rise {rise:.3g}")
             if "steady" in keys:
                 half = max(0.4 * abs(mean), 1.0)
                 lo = mean - half

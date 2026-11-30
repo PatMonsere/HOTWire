@@ -508,6 +508,6 @@ def test_2027_starter_checks():
         rec["/HOT/Pit/Intake/RollerAmps"].append((t, 10.0))
         rec["/HOT/Pit/Drive/Speed"].append((t, 0.3 if 13.0 <= t < 14.0 or 15.0 <= t < 16.0 else 0.0))
         rec["/HOT/Pit/Drive/TurnRate"].append((t, 0.5 if 17.0 <= t < 19.0 else 0.0))
-        rec["/HOT/Pit/Drive/TotalAmps"].append((t, 20.0))
+        rec["/HOT/Pit/Drive/TotalAmps"].append((t, 4.0))  # ~ the real robot on 2026-11-28 (1.1 mAh per 1 s step)
     res = an.analyze(cfg, rec, final=True)
     assert all(r.status == "pass" for r in res), an.report_text(res)

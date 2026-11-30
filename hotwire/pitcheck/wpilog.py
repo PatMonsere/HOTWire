@@ -24,10 +24,15 @@ def read_wpilog(
     wanted_topics: list[str] | None = None,
     metadata: dict | None = None,
     string_topics: list[str] | None = None,
+    raw_topics: list[str] | None = None,
+    wanted_prefixes: list[str] | None = None,
 ):
     """Return ({topic: [(t_seconds, value)]}, {topic: type}) for numeric entries.
 
     string_topics: string entries to read too (values stay strings), e.g. the pit step name.
+    raw_topics: entries of any type to read as raw bytes, e.g. "DS:controlWord" (struct:ControlWord).
+    wanted_prefixes: numeric entries whose topic starts with one of these are read too
+    (e.g. "/Energy/" for every energy meter the robot logs, without knowing their names).
 
     wanted_topics: NT topic names (with or without leading '/'). None = all numeric.
     metadata: if given, filled with {topic: entry metadata string} (for NT entries
@@ -43,6 +48,8 @@ def read_wpilog(
     pos = 12 + extra
     wanted = {norm(t) for t in wanted_topics} if wanted_topics else None
     strings = {norm(t) for t in string_topics} if string_topics else set()
+    raws = {norm(t) for t in raw_topics} if raw_topics else set()
+    prefixes = tuple(norm(p) for p in wanted_prefixes) if wanted_prefixes else ()
 
     entries: dict[int, tuple[str, str]] = {}  # id -> (topic, type)
     out: dict[str, list[tuple[float, float]]] = {}
@@ -78,7 +85,12 @@ def read_wpilog(
                 typ = payload[q + 4 : q + 4 + ln].decode("utf-8", "replace")
                 q += 4 + ln
                 topic = norm(name[3:]) if name.startswith("NT:") else norm(name)
-                if (typ in NUMERIC and (wanted is None or topic in wanted)) or (typ == "string" and topic in strings):
+                numeric_ok = typ in NUMERIC and (
+                    wanted is None or topic in wanted or (prefixes and topic.startswith(prefixes))
+                )
+                if numeric_ok or (typ == "string" and topic in strings) or topic in raws:
+                    if topic in raws:
+                        typ = "raw:" + typ
                     entries[new_id] = (topic, typ)
                     types[topic] = typ
                     if metadata is not None and q + 4 <= len(payload):
@@ -93,7 +105,9 @@ def read_wpilog(
             continue
         topic, typ = e
         try:
-            if typ == "double":
+            if typ.startswith("raw:"):
+                v = bytes(payload)
+            elif typ == "double":
                 v = struct.unpack("<d", payload)[0]
             elif typ == "float":
                 v = struct.unpack("<f", payload)[0]

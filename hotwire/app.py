@@ -29,6 +29,7 @@ from hotwire.settings import Settings
 from hotwire.ui.cameras_tab import CamerasTab
 from hotwire.ui.common import STATUS_COLORS, badge_style, make_icon
 from hotwire.ui.context import AppContext
+from hotwire.ui.energy_tab import EnergyTab
 from hotwire.ui.jetson_tab import JetsonTab
 from hotwire.ui.logs_tab import LogsTab
 from hotwire.ui.pit_tab import PitTab
@@ -67,6 +68,7 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.logs_tab = LogsTab(ctx)
         self.pit_tab = PitTab(ctx)
+        self.energy_tab = EnergyTab(ctx)
         self.signals_tab = SignalsTab(ctx)
         self.cams_tab = CamerasTab(ctx)
         self.jetson_tab = JetsonTab(ctx)
@@ -77,6 +79,7 @@ class MainWindow(QMainWindow):
         for tab, name in (
             (self.logs_tab, "Logs"),
             (self.pit_tab, "Pit Test"),
+            (self.energy_tab, "Energy"),
             (self.signals_tab, "Signals"),
             (self.cams_tab, "Cameras"),
             (self.jetson_tab, "Jetson"),
@@ -250,6 +253,7 @@ class MainWindow(QMainWindow):
         # that weren't kept are put back (camtune pending file)
         self.cams_tab.shutdown()
         self.signals_tab.shutdown()
+        self.energy_tab.shutdown()
         self.pit_tab.shutdown()  # recording and the pit step subscription
         self.ctx.stop_nt()
         self.tray.hide()

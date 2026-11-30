@@ -12,6 +12,13 @@
 - [x] Bump `hotwire/__init__.py` `__version__`: now 0.3.0 (release v0.2.0 was built from `signals-tab` with 0.1.0 in it).
 - [x] Merge `signals-tab` into `main` (with release v0.3.0, 2026-11-24).
 
+## Energy tab (0.6.0, idea from 1678's PowerSlice)
+- [x] Energy tab: robot logs in the save folder (newest first) with totals; the selected/newest log's per-subsystem energy (kJ, %, Ah, avg / peak W, auto / teleop), battery lowest / avg and time below 11 / 10 V, and a plot of energy / power / current per subsystem over time with the battery voltage below. Uses every `Energy/*` meter in the log.
+- [x] Pit checks: `mah_max` (charge drawn, current signal) and `rise_max` (counter growth); `pit_checks_2027.yaml` has loose `mah_max` limits (~3x the 2026-11-28 run).
+- [ ] **Robot code (2027_Biocore)**: an `EnergyMeter` for every motor subsystem (today: Drive, Intake, Total). Each new one shows up on the Energy tab by itself; the "Other (not metered)" row shows what Total covers that no named meter does.
+- [ ] Check on a real match log (FMS: auto + teleop split, event / match names).
+- [ ] Later: battery health per battery (internal resistance from voltage sag vs current, needs a battery ID per match), Signals tab cursors showing Ah / energy between them, CSV export, energy groups (YAML) for robots without Energy/* meters.
+
 ## Cameras tab: image tuning (0.5.0)
 - [x] New layout: camera tiles fill the tab's height on the left (2 columns up to 4 cameras, 3 for 5-6), settings panel on the right. Click a tile to select it, double-click to stream only that one.
 - [x] Settings panel: exposure, gamma, contrast, brightness (Read from camera / Apply), Tune this camera / Tune all / Stop, before/now table (settings, tags per frame, capture fps, ambiguity, picture brightness and contrast, blown highlights, crushed shadows, score), Show before (picture from before tuning in the tile), Keep / Undo / Keep all / Undo all.
