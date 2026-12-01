@@ -155,6 +155,14 @@ def test_energy_tab_shows_the_newest_log(tmp_path, monkeypatch):
         assert tab.parts.rowCount() == 3 and tab.parts.item(0, 0).text() == "Drive"
         assert tab.log_table.item(0, 3).text() == f"{tab.report.total_kj:.1f}"
         assert set(tab._checks) == {"Drive", "Intake", "Total"}
+        assert tab.cursor_x is None and tab.parts.item(0, 8).text() == ""
+        tab.set_cursor(10.0)  # in auto, drive at 20 A
+        assert "Cursor 10.00 s" in tab.cursor_label.text() and "auto" in tab.cursor_label.text()
+        kj, w, a = (float(x.split()[0]) for x in tab.parts.item(0, 8).text().split(" · "))
+        assert kj == pytest.approx(2.4, abs=0.1) and a == pytest.approx(20, abs=1.5)
+        assert all(ln.isVisible() and ln.value() == 10.0 for ln in tab._cursor_lines)
+        tab.set_cursor(1e6)  # clamped to the end of the log
+        assert tab.cursor_x == pytest.approx(float(tab.series.t[-1]))
         tab.mode.setCurrentIndex(1)  # power
         tab.load(old)
         while time.time() - t < 15 and tab.report.name != old.name:
@@ -199,3 +207,32 @@ checks:
     assert m["rise"].value == pytest.approx(0.00333, rel=0.05) and m["rise"].status == "pass"
     sugg = {s.key: s.new for s in an.learn(cfg, rec)}
     assert sugg["mah_max"] == pytest.approx(5.0, rel=0.05)  # 1.5 x 3.33
+
+
+def test_log_time_and_ranges(tmp_path):
+    from datetime import datetime, timedelta
+
+    now = datetime.now().astimezone()
+
+    def named(t: datetime) -> Path:
+        p = tmp_path / f"WPILIB_{t.astimezone(timezone.utc):%Y%m%d_%H%M%S}.wpilog"
+        p.write_bytes(b"x")
+        return p
+
+    from datetime import timezone
+
+    today = named(now.replace(hour=0, minute=30) if now.hour else now)
+    yesterday = named(now.replace(hour=12, minute=0) - timedelta(days=1))
+    last_week = named(now - timedelta(days=5))
+    old = named(now - timedelta(days=30))
+    unset = tmp_path / "WPILIB_19700101_000012.wpilog"  # robot clock not set: the file time counts
+    unset.write_bytes(b"x")
+    assert en.log_time(today).date() == now.date()
+    assert en.log_time(unset).date() == now.date()
+    logs = en.find_logs(tmp_path)
+    assert logs[-3:] == [yesterday, last_week, old] and set(logs[:2]) == {today, unset}
+    assert set(en.pick_logs(logs, "today", now)) == {today, unset}
+    assert en.pick_logs(logs, "2d", now)[-1] == yesterday
+    assert en.pick_logs(logs, "7d", now)[-1] == last_week
+    assert en.pick_logs(logs, "10", now) == logs and en.pick_logs(logs, "2", now) == logs[:2]
+    assert en.pick_logs(logs, "all", now) == logs

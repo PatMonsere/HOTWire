@@ -14,6 +14,7 @@
 
 ## Energy tab (0.6.0, idea from 1678's PowerSlice)
 - [x] Energy tab: robot logs in the save folder (newest first) with totals; the selected/newest log's per-subsystem energy (kJ, %, Ah, avg / peak W, auto / teleop), battery lowest / avg and time below 11 / 10 V, and a plot of energy / power / current per subsystem over time with the battery voltage below. Uses every `Energy/*` meter in the log.
+- [x] Log list range (today / last 2 days / last 7 days / last 10 or 25 logs / all) and a plot cursor with each part's kJ / W / A at that time (0.6.1).
 - [x] Pit checks: `mah_max` (charge drawn, current signal) and `rise_max` (counter growth); `pit_checks_2027.yaml` has loose `mah_max` limits (~3x the 2026-11-28 run).
 - [ ] **Robot code (2027_Biocore)**: an `EnergyMeter` for every motor subsystem (today: Drive, Intake, Total). Each new one shows up on the Energy tab by itself; the "Other (not metered)" row shows what Total covers that no named meter does.
 - [ ] Check on a real match log (FMS: auto + teleop split, event / match names).

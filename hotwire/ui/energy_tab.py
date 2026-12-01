@@ -1,16 +1,18 @@
 """Energy tab: how much battery each part of the robot used in a match (from the robot logs).
 
 Left: the robot logs in the save folder (newest first) with a one-line summary each
-(cached next to the log). Right: the selected log (the newest by default): header line,
-per-subsystem table (energy kJ, %, Ah, average / peak power, auto / teleop) and a plot of
-cumulative energy (or power, or current) per subsystem over time, with the battery voltage
-below. Everything is read from local files (no robot connection), see hotwire/energy.py.
+(cached next to the log); "Show" picks which ones (today, last 2 / 7 days, last N logs).
+Right: the selected log (the newest by default): header line, per-subsystem table (energy kJ,
+%, Ah, average / peak power, auto / teleop, value at the cursor) and a plot of cumulative
+energy (or power, or current) per subsystem over time, with the battery voltage below.
+Click the plot (or drag the line) to move the cursor: the "At cursor" column shows each
+part's energy so far, power and current at that time, and the line above the plot the time,
+mode and battery voltage. Everything is read from local files (no robot connection), see
+hotwire/energy.py.
 """
 
 from __future__ import annotations
 
-import re
-from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -38,8 +40,14 @@ from hotwire.ui.common import Job
 from hotwire.ui.signal_strips import PLOT_BG, PLOT_FG  # noqa: F401  (also sets pyqtgraph's colors)
 
 MODES = [("Energy (kJ)", "kj"), ("Power (W)", "watts"), ("Current (A)", "amps")]
-PART_COLS = ["Subsystem", "Energy (kJ)", "Energy %", "Draw (Ah)", "Avg power (W)", "Peak power (W)", "Auto (kJ)", "Teleop (kJ)"]
+PART_COLS = [
+    "Subsystem", "Energy (kJ)", "Energy %", "Draw (Ah)", "Avg power (W)", "Peak power (W)",
+    "Auto (kJ)", "Teleop (kJ)", "At cursor",
+]
+CURSOR_COL = len(PART_COLS) - 1
 LOG_COLS = ["When", "Match", "Enabled", "Energy (kJ)", "Draw (Ah)", "Battery min (V)"]
+DEFAULT_RANGE = "10"
+CURSOR_HINT = "Click the plot to put a cursor there"
 
 
 def _color(i: int) -> QColor:
@@ -48,19 +56,21 @@ def _color(i: int) -> QColor:
 
 def _when(p: Path) -> str:
     """'Nov 28 14:26' (local time) from WPILIB_/FRC_<yyyymmdd>_<hhmmss> (UTC), else the file's time."""
-    m = re.match(r"(?:WPILIB|FRC)_(\d{8})_(\d{6})", p.name)
-    try:
-        if m:
-            t = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc).astimezone()
-        else:
-            t = datetime.fromtimestamp(p.stat().st_mtime)
-        return t.strftime("%b %d %H:%M")
-    except (ValueError, OSError):
-        return p.name
+    return en.log_time(p).strftime("%b %d %H:%M")
 
 
 def _mmss(s: float) -> str:
     return f"{int(s // 60)}:{int(round(s % 60)):02d}"
+
+
+def _right(text: str, bold: bool = False) -> QTableWidgetItem:
+    it = QTableWidgetItem(text)
+    it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+    if bold:
+        fnt = it.font()
+        fnt.setBold(True)
+        it.setFont(fnt)
+    return it
 
 
 class EnergyTab(QWidget):
@@ -74,10 +84,21 @@ class EnergyTab(QWidget):
         self._scan_job = None
         self._load_job = None
         self._scanned = False
+        self._rescan = False
         self._checks: dict[str, QCheckBox] = {}
+        self.cursor_x: float | None = None
+        self._cursor_lines: list[pg.InfiniteLine] = []
 
         # --- top bar
         top = QHBoxLayout()
+        top.addWidget(QLabel("Show:"))
+        self.range = QComboBox()
+        for text, key in en.RANGES:
+            self.range.addItem(text, key)
+        self.range.setCurrentIndex(self.range.findData(DEFAULT_RANGE))
+        self.range.setToolTip("Which robot logs to list. Days are calendar days on this laptop.")
+        self.range.currentIndexChanged.connect(self.scan)
+        top.addWidget(self.range)
         b_refresh = QPushButton("Refresh")
         b_refresh.setToolTip("Look for new robot logs in the save folder")
         b_refresh.clicked.connect(self.scan)
@@ -85,6 +106,9 @@ class EnergyTab(QWidget):
         b_open.clicked.connect(self.open_log)
         top.addWidget(b_refresh)
         top.addWidget(b_open)
+        self.count = QLabel("")
+        top.addWidget(self.count)
+        top.addSpacing(12)
         self.info = QLabel(
             "Battery used by each part of the robot, from the robot's Energy/... meters in the pulled logs. "
             "Only enabled time counts."
@@ -118,6 +142,10 @@ class EnergyTab(QWidget):
         self.parts.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.parts.verticalHeader().setVisible(False)
         self.parts.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.parts.horizontalHeader().setSectionResizeMode(CURSOR_COL, QHeaderView.ResizeMode.ResizeToContents)
+        self.parts.horizontalHeaderItem(CURSOR_COL).setToolTip(
+            "At the cursor: energy used so far, power and current"
+        )
         self.parts.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
         ctl = QHBoxLayout()
@@ -131,6 +159,8 @@ class EnergyTab(QWidget):
         self.check_row = QHBoxLayout()
         ctl.addLayout(self.check_row)
         ctl.addStretch(1)
+        self.cursor_label = QLabel("")
+        ctl.addWidget(self.cursor_label)
 
         self.plot = pg.PlotWidget()
         self.plot.showGrid(x=True, y=True, alpha=0.25)
@@ -141,6 +171,8 @@ class EnergyTab(QWidget):
         self.vplot.showGrid(x=True, y=True, alpha=0.25)
         self.vplot.setLabel("left", "Battery (V)")
         self.vplot.setXLink(self.plot)
+        for w in (self.plot, self.vplot):
+            w.scene().sigMouseClicked.connect(lambda ev, w=w: self._plot_clicked(w, ev))
 
         right = QWidget()
         rv = QVBoxLayout(right)
@@ -165,6 +197,7 @@ class EnergyTab(QWidget):
 
     def shutdown(self):
         """Quitting: stop reading logs in the background (local files only, nothing on the robot)."""
+        self._rescan = False
         if self._scan_job is not None:
             self._scan_job.cancel.set()
 
@@ -173,15 +206,19 @@ class EnergyTab(QWidget):
         super().showEvent(e)
         self.scan()  # new logs may have been pulled since last time
 
-    def scan(self):
-        if self._scan_job is not None:
+    def scan(self, *_):
+        if self._scan_job is not None:  # a scan is running: stop it and start over when it ends
+            self._rescan = True
+            self._scan_job.cancel.set()
             return
         folder = self.ctx.settings.save_folder
+        rng = self.range.currentData()
         self._scanned = True
 
         def work(job):
-            logs = en.find_logs(folder)
-            job.progress.emit(("list", logs))
+            found = en.find_logs(folder)
+            logs = en.pick_logs(found, rng)
+            job.progress.emit(("list", logs, len(found)))
             for p in logs:
                 if job.cancel.is_set():
                     break
@@ -192,8 +229,10 @@ class EnergyTab(QWidget):
             return len(logs)
 
         def progress(msg):
+            if self._rescan:
+                return  # stale: a new scan follows
             if msg[0] == "list":
-                self._fill_logs(msg[1])
+                self._fill_logs(msg[1], msg[2])
             elif msg[0] == "summary":
                 self._fill_summary(msg[1], msg[2])
             elif msg[0] == "error":
@@ -201,16 +240,21 @@ class EnergyTab(QWidget):
 
         def done(_n):
             self._scan_job = None
+            if self._rescan:
+                self._rescan = False
+                self.scan()
 
         def failed(err):
             self._scan_job = None
+            self._rescan = False
             self.info.setText(f"Couldn't read the logs: {err.splitlines()[0]}")
 
         self._scan_job = Job(work).start(done, failed, progress)
 
-    def _fill_logs(self, logs: list[Path]):
+    def _fill_logs(self, logs: list[Path], found: int):
         selected = self.current
         self.logs = logs
+        self.count.setText(f"{len(logs)} of {found} logs")
         self.log_table.blockSignals(True)
         self.log_table.setRowCount(len(logs))
         for r, p in enumerate(logs):
@@ -221,13 +265,23 @@ class EnergyTab(QWidget):
                 self.log_table.setItem(r, c, QTableWidgetItem("…" if c == 1 else ""))
         self.log_table.blockSignals(False)
         if not logs:
-            self.header.setText("No robot logs in the save folder yet")
-            self.sub.setText(f"Save folder: {self.ctx.settings.save_folder}. Pull logs on the Logs tab.")
+            if self.current is not None:
+                return  # keep showing the log that's open
+            if found:
+                self.header.setText(f"No robot logs from {self.range.currentText().lower()}")
+                self.sub.setText(f"There are {found} older ones: pick a longer range next to Show.")
+            else:
+                self.header.setText("No robot logs in the save folder yet")
+                self.sub.setText(f"Save folder: {self.ctx.settings.save_folder}. Pull logs on the Logs tab.")
             return
-        row = logs.index(selected) if selected in logs else 0
-        self.log_table.selectRow(row)  # the newest log by default
-        if selected not in logs:
-            self.load(logs[0])
+        if selected in logs:
+            self.log_table.blockSignals(True)
+            self.log_table.selectRow(logs.index(selected))
+            self.log_table.blockSignals(False)
+        else:
+            self.log_table.selectRow(0)  # the newest log by default
+            if self.current != logs[0]:
+                self.load(logs[0])
 
     def _row_of(self, p: Path) -> int:
         try:
@@ -304,9 +358,9 @@ class EnergyTab(QWidget):
         if not rep.parts:
             self.sub.setText(rep.note)
             self.parts.setRowCount(0)
-            self.plot.clear()
-            self.vplot.clear()
+            self.series = None
             self._set_checks([])
+            self._plot()
             return
         bits = [f"enabled {_mmss(rep.enabled_s)}"]
         if rep.auto_s:
@@ -333,17 +387,17 @@ class EnergyTab(QWidget):
             ]
             bold = p.name in en.TOTAL_NAMES
             for c, v in enumerate(vals):
-                it = QTableWidgetItem(v)
-                if c:
-                    it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                if bold:
+                it = _right(v, bold) if c else QTableWidgetItem(v)
+                if not c and bold:
                     fnt = it.font()
                     fnt.setBold(True)
                     it.setFont(fnt)
                 self.parts.setItem(r, c, it)
         h = self.parts.horizontalHeader().sizeHint().height() + len(rep.parts) * self.parts.verticalHeader().defaultSectionSize()
         self.parts.setFixedHeight(h + 2 * self.parts.frameWidth() + 2)
-        self._set_checks([p.name for p in rep.parts if p.name in s.kj])
+        self._set_checks([p.name for p in rep.parts if s is not None and p.name in s.kj])
+        if s is not None and self.cursor_x is not None and len(s.t) and not (s.t[0] <= self.cursor_x <= s.t[-1]):
+            self.cursor_x = None  # the new log is shorter
         self._plot()
 
     def _set_checks(self, names: list[str]):
@@ -365,7 +419,9 @@ class EnergyTab(QWidget):
         s = self.series
         self.plot.clear()
         self.vplot.clear()
+        self._cursor_lines = []
         if s is None:
+            self._update_cursor()
             return
         key = self.mode.currentData()
         data = getattr(s, key)
@@ -387,3 +443,63 @@ class EnergyTab(QWidget):
                 self.vplot.addItem(pg.InfiniteLine(pos=v, angle=0, pen=pg.mkPen(col, style=Qt.PenStyle.DashLine)))
             lo = float(np.nanmin(s.volts)) if np.isfinite(s.volts).any() else 9.0
             self.vplot.setYRange(min(lo, en.LOW_V) - 0.3, max(13.0, float(np.nanmax(s.volts)) + 0.2))
+        if len(s.t):
+            for w in (self.plot, self.vplot):
+                line = pg.InfiniteLine(
+                    pos=self.cursor_x if self.cursor_x is not None else float(s.t[0]),
+                    angle=90, movable=True,
+                    pen=pg.mkPen("#e8e8e8", width=1.5, style=Qt.PenStyle.DashLine),
+                    hoverPen=pg.mkPen("#ffffff", width=2.5),
+                )
+                line.setVisible(self.cursor_x is not None)
+                line.setZValue(20)
+                line.sigPositionChanged.connect(lambda ln: self.set_cursor(ln.value()))
+                w.addItem(line, ignoreBounds=True)
+                self._cursor_lines.append(line)
+        self._update_cursor()
+
+    # ------------------------------------------------------------ cursor
+    def _plot_clicked(self, w: pg.PlotWidget, ev):
+        if ev.button() != Qt.MouseButton.LeftButton or self.series is None:
+            return
+        vb = w.getPlotItem().vb
+        if vb.sceneBoundingRect().contains(ev.scenePos()):
+            self.set_cursor(vb.mapSceneToView(ev.scenePos()).x())
+
+    def set_cursor(self, x: float | None):
+        s = self.series
+        if x is not None and s is not None and len(s.t):
+            x = float(min(max(x, s.t[0]), s.t[-1]))
+        self.cursor_x = x
+        for line in self._cursor_lines:
+            line.blockSignals(True)
+            if x is not None:
+                line.setValue(x)
+            line.setVisible(x is not None)
+            line.blockSignals(False)
+        self._update_cursor()
+
+    def _update_cursor(self):
+        """The "At cursor" column and the time / mode / battery line for the cursor's time."""
+        s, rep, x = self.series, self.report, self.cursor_x
+        if s is None or rep is None or x is None or not len(s.t):
+            self.cursor_label.setText(CURSOR_HINT if s is not None else "")
+            self.cursor_label.setStyleSheet("color:palette(placeholder-text);")
+            for r in range(self.parts.rowCount()):
+                self.parts.setItem(r, CURSOR_COL, QTableWidgetItem(""))
+            return
+        mode = next((md for a, b, md in s.spans if a <= x <= b), "disabled")
+        bits = [f"Cursor {x:.2f} s", mode]
+        if s.volts is not None:
+            v = float(np.interp(x, s.t, s.volts))
+            if np.isfinite(v):
+                bits.append(f"battery {v:.2f} V")
+        self.cursor_label.setText("  ·  ".join(bits))
+        self.cursor_label.setStyleSheet("font-weight:bold;")
+        for r, p in enumerate(rep.parts):
+            if p.name in s.kj:
+                kj, w, a = (float(np.interp(x, s.t, d[p.name])) for d in (s.kj, s.watts, s.amps))
+                text = f"{kj:.2f} kJ · {w:.0f} W · {a:.1f} A"
+            else:
+                text = "-"
+            self.parts.setItem(r, CURSOR_COL, _right(text, p.name in en.TOTAL_NAMES))

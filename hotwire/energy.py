@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
@@ -273,8 +274,38 @@ def summary(log: str | Path) -> EnergyReport:
     return rep
 
 
-def find_logs(save_folder: str | Path, limit: int = 60) -> list[Path]:
-    """Robot .wpilog files in the save folder (newest first), not the Driver Station's own logs."""
+_TIME_RE = re.compile(r"(?:WPILIB|FRC)_(\d{8})_(\d{6})")
+
+# Log list ranges for the Energy tab: (label, key). Days are local calendar days.
+RANGES = [
+    ("Today", "today"),
+    ("Last 2 days", "2d"),
+    ("Last 7 days", "7d"),
+    ("Last 10 logs", "10"),
+    ("Last 25 logs", "25"),
+    ("All", "all"),
+]
+
+
+def log_time(p: Path) -> datetime:
+    """When the log started (local time): the UTC time in a WPILIB_/FRC_ name, else the
+    file's modified time (also when the name has a pre-2000 date: robot clock not set)."""
+    m = _TIME_RE.match(p.name)
+    if m:
+        try:
+            t = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+            if t.year >= 2000:
+                return t.astimezone()
+        except ValueError:
+            pass
+    try:
+        return datetime.fromtimestamp(p.stat().st_mtime).astimezone()
+    except OSError:
+        return datetime.fromtimestamp(0).astimezone()
+
+
+def find_logs(save_folder: str | Path, limit: int = 500) -> list[Path]:
+    """Robot .wpilog files in the save folder (newest first by log time), not the Driver Station's own logs."""
     root = Path(save_folder)
     if not root.exists():
         return []
@@ -283,5 +314,17 @@ def find_logs(save_folder: str | Path, limit: int = 60) -> list[Path]:
         for p in root.rglob("*.wpilog")
         if not p.name.startswith("FIRST_DS_") and "PitTests" not in p.parts and p.parent.name != "ds"
     ]
-    logs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    logs.sort(key=log_time, reverse=True)
     return logs[:limit]
+
+
+def pick_logs(logs: list[Path], rng: str, now: datetime | None = None) -> list[Path]:
+    """The logs (newest first) in a RANGES key: today / 2d / 7d (local days), a count, or all."""
+    if rng == "all":
+        return list(logs)
+    if rng.isdigit():
+        return logs[: int(rng)]
+    days = {"today": 1, "2d": 2, "7d": 7}.get(rng, 1)
+    now = now or datetime.now().astimezone()
+    since = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days - 1)
+    return [p for p in logs if log_time(p) >= since]
