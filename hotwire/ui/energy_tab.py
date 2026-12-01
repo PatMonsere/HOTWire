@@ -18,7 +18,7 @@ from pathlib import Path
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QFontMetrics
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -47,7 +47,8 @@ PART_COLS = [
 CURSOR_COL = len(PART_COLS) - 1
 LOG_COLS = ["When", "Match", "Enabled", "Energy (kJ)", "Draw (Ah)", "Battery min (V)"]
 DEFAULT_RANGE = "10"
-CURSOR_HINT = "Click the plot to put a cursor there"
+CURSOR_WIDEST = "000.00 kJ · -0000 W · -000.0 A"  # sets the "At cursor" column width
+CURSOR_HINT ="Click the plot to put a cursor there"
 
 
 def _color(i: int) -> QColor:
@@ -142,7 +143,11 @@ class EnergyTab(QWidget):
         self.parts.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.parts.verticalHeader().setVisible(False)
         self.parts.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.parts.horizontalHeader().setSectionResizeMode(CURSOR_COL, QHeaderView.ResizeMode.ResizeToContents)
+        # fixed width for the widest value, so moving the cursor doesn't shift the other columns
+        self.parts.horizontalHeader().setSectionResizeMode(CURSOR_COL, QHeaderView.ResizeMode.Fixed)
+        bold = self.parts.font()
+        bold.setBold(True)
+        self.parts.setColumnWidth(CURSOR_COL, QFontMetrics(bold).horizontalAdvance(CURSOR_WIDEST) + 24)
         self.parts.horizontalHeaderItem(CURSOR_COL).setToolTip(
             "At the cursor: energy used so far, power and current"
         )
