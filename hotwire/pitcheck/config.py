@@ -35,6 +35,16 @@ Expectation keys (per signal):
                  means friction or binding.
     rise_max     how much a COUNTER signal grows over the window (last - first), e.g. the
                  robot's Energy/Intake amp-hour meter; must be <= this
+
+Camera checks (optional section; without it every camera HOTVision publishes is checked while
+recording, see hotwire/pitcheck/cameras.py):
+
+    cameras:
+      expect: [FRONT, LEFT, BACK_LEFT, BACK_RIGHT]   # a missing camera fails
+      min_fps: 30
+      max_frame_age_s: 1.0
+      stream: true          # also watch each camera's stream for a few seconds
+    # cameras: false        # no camera checks
 """
 
 from __future__ import annotations
@@ -46,6 +56,7 @@ from pathlib import Path
 from ruamel.yaml import YAML
 
 from hotwire.nt4 import norm
+from hotwire.pitcheck import cameras as cam_checks
 
 EXPECT_KEYS = {
     "mah_max",
@@ -105,6 +116,7 @@ class PitConfig:
     errors: list[str] = field(default_factory=list)
     path: Path | None = None
     step_topic: str = DEFAULT_STEP_TOPIC  # string topic with the robot's pit step name
+    cameras: cam_checks.CameraCheckCfg = field(default_factory=cam_checks.CameraCheckCfg)
 
     def topic(self, alias: str) -> str:
         return self.signals.get(alias, norm(alias))
@@ -241,6 +253,7 @@ def load_text(text: str, path: Path | None = None) -> PitConfig:
         errors=errors,
         path=path,
         step_topic=_step_topic(doc.get("step_signal"), signals),
+        cameras=cam_checks.parse(doc.get("cameras"), errors),
     )
 
 

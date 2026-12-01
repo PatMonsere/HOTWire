@@ -58,3 +58,34 @@ def test_missing_folders(tmp_path):
     assert dslogs.copy_new(tmp_path / "nope", tmp_path / "save", "SystemCore") == []
     assert dslogs.name_time("FIRST_DS_20261125_234634.wpilog").hour == 23
     assert dslogs.name_time("random.wpilog") is None
+
+
+def test_newest_pit_test_goes_next_to_the_match_log(tmp_path):
+    from datetime import datetime, timedelta
+
+    save = tmp_path / "save"
+    match_utc = datetime(2026, 11, 30, 18, 0, 0)  # FMS match log start (UTC, as in the name)
+    local = lambda m: (match_utc - timedelta(minutes=m)).replace(tzinfo=__import__("datetime").timezone.utc).astimezone()
+    for minutes in (90, 40, 10):  # too old, older, newest
+        run = save / "PitTests" / local(minutes).strftime(dslogs.PIT_STAMP)
+        run.mkdir(parents=True)
+        (run / "report.txt").write_text(f"{minutes} min before")
+    after = save / "PitTests" / local(-5).strftime(dslogs.PIT_STAMP)  # after the match started
+    after.mkdir()
+    q12 = save / "SystemCore" / "MIGA" / "Q12"
+    q12.mkdir(parents=True)
+    (q12 / f"WPILIB_{match_utc:%Y%m%d_%H%M%S}_MIGA_Q12.wpilog").write_bytes(b"robot")
+    practice = save / "SystemCore" / "2026-11-30"
+    practice.mkdir(parents=True)
+    (practice / f"WPILIB_{match_utc:%Y%m%d_%H%M%S}.wpilog").write_bytes(b"robot")  # practice: no copy
+
+    done = dslogs.copy_pit_tests(save, "SystemCore")
+    assert len(done) == 1
+    newest = local(10).strftime(dslogs.PIT_STAMP)
+    assert done[0].dest == q12 / "pit" / newest
+    assert (q12 / "pit" / newest / "report.txt").read_text() == "10 min before"
+    assert [d.name for d in (q12 / "pit").iterdir()] == [newest]
+    assert not (practice / "pit").exists()
+    assert (save / "PitTests" / newest / "report.txt").exists()  # the original stays
+    assert dslogs.copy_pit_tests(save, "SystemCore") == []  # already there
+    assert dslogs.copy_pit_tests(tmp_path / "nope", "SystemCore") == []

@@ -13,6 +13,11 @@ Where a copy goes:
 A copy that was put in a date folder is moved next to its robot log once that is downloaded.
 Only copies: the originals stay (the Driver Station manages them). A file modified in the last
 `in_use_seconds` is still being written and is left for later.
+
+Pit test next to a match log (`copy_pit_tests`): the newest pit test run saved in the hour
+before an FMS match log started (<save>/PitTests/<stamp>/) is copied to <match folder>/pit/<stamp>/.
+Nothing ties a pit test to a match, but the last one before it is most likely the check for it.
+Match logs only (event + match in the name), not practice. Copies only; PitTests keeps everything.
 """
 
 from __future__ import annotations
@@ -29,6 +34,9 @@ DEFAULT_DIR = r"C:\Users\Public\Documents\FIRSTDriverStation\Logs"
 DS_RE = re.compile(r"^FIRST_DS_(\d{8})_(\d{6})\.wpilog$")
 ROBOT_RE = re.compile(r"^(?:FRC|WPILIB)_(\d{8})_(\d{6})(?:_[A-Za-z0-9]+_[A-Za-z]+\d+)?\.wpilog$")
 MATCH_WINDOW_S = 30
+MATCH_LOG_RE = re.compile(r"^(?:FRC|WPILIB)_(\d{8})_(\d{6})_[A-Za-z0-9]+_[A-Za-z]+\d+\.wpilog$")
+PIT_WINDOW_S = 3600  # pit tests from this long before a match log's start go into its folder
+PIT_STAMP = "%Y-%m-%d_%H-%M-%S"  # PitTests/<stamp>, laptop local time (pit_tab.save_run)
 
 
 @dataclass
@@ -111,4 +119,47 @@ def copy_new(
         shutil.copy2(src, part)
         os.replace(part, dest)
         done.append(DsCopy(src, dest, "copied"))
+    return done
+
+
+def pit_time(folder: Path) -> datetime | None:
+    """The (UTC) time of a PitTests/<stamp> folder (the stamp is laptop local time)."""
+    try:
+        return datetime.strptime(folder.name, PIT_STAMP).astimezone(timezone.utc).replace(tzinfo=None)
+    except ValueError:
+        return None
+
+
+def copy_pit_tests(save_folder: str | Path, device: str, window_s: float = PIT_WINDOW_S) -> list[DsCopy]:
+    """For each FMS match log: copies the newest pit test run saved within `window_s` before the
+    log's start into <match folder>/pit/<stamp>/ (skipped if already there). Returns what it copied."""
+    if not str(save_folder).strip():
+        return []
+    pit_root = Path(save_folder) / "PitTests"
+    base = Path(save_folder) / device
+    if not pit_root.is_dir() or not base.is_dir():
+        return []
+    runs = [(t, d) for d in pit_root.iterdir() if d.is_dir() and (t := pit_time(d)) is not None]
+    if not runs:
+        return []
+    done: list[DsCopy] = []
+    for log in base.rglob("*.wpilog"):
+        if not MATCH_LOG_RE.match(log.name):
+            continue
+        t = name_time(log.name)
+        if t is None:
+            continue
+        before = [(rt, run) for rt, run in runs if 0 <= (t - rt).total_seconds() <= window_s]
+        if not before:
+            continue
+        run = max(before, key=lambda x: x[0])[1]
+        dest = log.parent / "pit" / run.name
+        if dest.exists():
+            continue
+        part = dest.with_name(dest.name + ".part")
+        if part.exists():
+            shutil.rmtree(part)
+        shutil.copytree(run, part)
+        os.replace(part, dest)
+        done.append(DsCopy(run, dest, "copied"))
     return done

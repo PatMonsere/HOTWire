@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import sys
+import time
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -35,9 +36,11 @@ from PySide6.QtWidgets import (
 )
 
 from hotwire.pitcheck import analyze as an
+from hotwire.pitcheck import cameras as cc
 from hotwire.pitcheck import config as pc
 from hotwire.pitcheck.recorder import Recorder, load_csv, save_csv
 from hotwire.pitcheck.wpilog import read_wpilog
+from hotwire.streams import StreamReader
 from hotwire.ui.common import status_color
 
 # In the .exe (PyInstaller) bundled files live under sys._MEIPASS
@@ -73,6 +76,16 @@ class PitTab(QWidget):
         self.rec: an.Recording = {}
         self.results: list[an.CheckResult] = []
         self.rec_source = ""
+        # camera checks while recording (hotwire/pitcheck/cameras.py): HOTVision topics found
+        # through a topics-only subscription, recorded by a 2nd Recorder; streams watched briefly
+        self._cam_disc_uid = None
+        self._cam_rec: Recorder | None = None
+        self._cam_wall0 = 0.0
+        self._cam_t0 = 0.0
+        self.cam_list: list[str] | None = None
+        self.cam_streams: dict[str, cc.StreamResult] | None = None
+        self._cam_readers: dict[str, tuple[StreamReader, str]] = {}
+        self._cam_stream_t0 = 0.0
 
         # --- config row: pick the checks file right here (recent files + Browse), not only in Settings
         cfg_row = QHBoxLayout()
@@ -284,6 +297,7 @@ class PitTab(QWidget):
     def shutdown(self):
         if self.recorder is not None:
             self.stop_recording()
+        self._camera_stop()  # streams, camera recorder, discovery subscription
         self._step_unsubscribe()
 
     # ------------------------------------------------------------ recording
@@ -307,6 +321,7 @@ class PitTab(QWidget):
         # the step name is always recorded with the run (saved in recording.csv)
         self.recorder = Recorder(self.ctx.nt, sorted(set(self.cfg.all_topics()) | {self.step_topic()}))
         self.recorder.start()
+        self._camera_start()
         self.rec_source = "live"
         self.btn_rec.setText("■  Stop && analyze")
         self.btn_file.setEnabled(False)
@@ -320,6 +335,7 @@ class PitTab(QWidget):
         self.live_timer.stop()
         self.recorder.stop()
         self.rec = self.recorder.snapshot()
+        self.rec.update(self._camera_stop())
         self.recorder = None
         self.btn_rec.setText("●  Start recording")
         self.btn_file.setEnabled(True)
@@ -336,10 +352,15 @@ class PitTab(QWidget):
             self.ctx.log("Pit test: stopped (robot on field / lock)")
             self.stop_recording()
             return
+        self._camera_tick()
         self.rec = self.recorder.snapshot()
+        if self._cam_rec is not None:
+            self.rec.update(self._cam_rec.snapshot())
         n = sum(len(v) for v in self.rec.values())
         t = self.recorder.now() - self.recorder.t_start_us / 1e6
-        silent = [k for k, v in self.rec.items() if not v and k != self.step_topic()]
+        silent = [
+            k for k, v in self.rec.items() if not v and k != self.step_topic() and not k.startswith(cc.NT_ROOT + "/")
+        ]
         self.rec_label.setText(
             f"Recording {t:5.1f} s · {n} samples"
             + (f" · no data yet from {len(silent)} signal(s): {', '.join(silent[:3])}" if silent else "")
@@ -369,6 +390,96 @@ class PitTab(QWidget):
         if self.cfg and self.cfg.path and self.cfg.path.exists():
             shutil.copy(self.cfg.path, folder / "pit_checks.yaml")  # which limits were used
         return folder
+
+    # ------------------------------------------------------------ camera checks
+    def _camera_start(self):
+        """Recording started: look for HOTVision's cameras (topics only, no values yet)."""
+        self.cam_list, self.cam_streams = None, None
+        self._cam_t0 = self.recorder.t_start_us / 1e6
+        if self.cfg is None or not self.cfg.cameras.enabled:
+            return
+        self._cam_wall0 = time.time()
+        self._cam_disc_uid = self.ctx.nt.subscribe([cc.NT_ROOT + "/"], prefix=True, topics_only=True)
+
+    def _camera_tick(self):
+        """While recording: after DISCOVER_S, record the cameras' health topics and watch each
+        camera's stream for STREAM_S."""
+        if self.cfg is None or not self.cfg.cameras.enabled or self.recorder is None:
+            return
+        cfg = self.cfg.cameras
+        now = time.time()
+        if self.cam_list is None and now - self._cam_wall0 >= cc.DISCOVER_S:
+            found = cc.cameras_in_topics(t.name for t in self.ctx.nt.topics())
+            self._cam_unsubscribe_discovery()
+            self.cam_list = sorted(set(found) | set(cfg.expect))
+            self._cam_rec = Recorder(self.ctx.nt, cc.topics_for(self.cam_list))
+            self._cam_rec.start()
+            self._cam_t0 = self._cam_rec.t_start_us / 1e6
+            self.ctx.log(f"Pit test: checking cameras {', '.join(self.cam_list) or '(none found)'}")
+            if cfg.stream:
+                self.cam_streams = {}
+                self._start_streams(found)
+        if self._cam_readers and now - self._cam_stream_t0 >= cc.STREAM_S:
+            self._stop_streams()
+
+    def _start_streams(self, found: dict[str, list[str]]):
+        devs = self.ctx.settings.devices_of("jetson")
+        if not devs:
+            for cam in found:
+                self.cam_streams[cam] = cc.StreamResult(error="no Jetson device in Settings", done=True)
+            return
+        if not self.ctx.gate(manual=True, transfer=False).allowed:
+            return
+        self._cam_stream_t0 = time.time()
+        for cam, pipes in sorted(found.items()):
+            pipe = cc.stream_pipeline(pipes)
+            if pipe is None:
+                self.cam_streams[cam] = cc.StreamResult(error="no pipeline to stream", done=True)
+                continue
+            r = StreamReader(devs[0], self.ctx.settings, cam, pipe)
+            r.start()
+            self._cam_readers[cam] = (r, pipe)
+            self.cam_streams[cam] = cc.StreamResult(pipe)  # not done yet
+
+    def _stop_streams(self):
+        secs = time.time() - self._cam_stream_t0
+        for cam, (r, pipe) in self._cam_readers.items():
+            r.stop()
+            if self.cam_streams is not None:
+                self.cam_streams[cam] = cc.StreamResult.from_stats(pipe, r.st, secs)
+        self._cam_readers = {}
+
+    def _cam_unsubscribe_discovery(self):
+        if self._cam_disc_uid is not None:
+            self.ctx.nt.unsubscribe(self._cam_disc_uid)
+            self._cam_disc_uid = None
+
+    def _camera_stop(self) -> dict:
+        """Stops everything the camera check started; returns the camera recording."""
+        self._stop_streams()
+        self._cam_unsubscribe_discovery()
+        data = {}
+        if self._cam_rec is not None:
+            self._cam_rec.stop()
+            data = self._cam_rec.snapshot()
+            self._cam_rec = None
+        return data
+
+    def _camera_results(self, final: bool, data_end: float | None) -> list[an.CheckResult]:
+        cfg = self.cfg.cameras
+        if not cfg.enabled:
+            return []
+        if self.rec_source == "live":
+            cams, streams, t0 = self.cam_list, self.cam_streams, self._cam_t0
+        else:  # a saved recording: only if it has camera data (older recordings and robot logs don't)
+            cams = cc.cameras_in_recording(self.rec)
+            if not cams:
+                return []
+            cams = sorted(set(cams) | set(cfg.expect))
+            streams = None
+            t0 = min(s[0][0] for k, s in self.rec.items() if k.startswith(cc.NT_ROOT + "/") and s)
+        t1 = data_end if data_end is not None else max((s[-1][0] for s in self.rec.values() if s), default=t0)
+        return cc.analyze_cameras(cfg, self.rec, cams, streams, t0, t1, final)
 
     # ------------------------------------------------------------ files
     def analyze_file(self):
@@ -403,6 +514,7 @@ class PitTab(QWidget):
         if self.cfg is None:
             return
         self.results = an.analyze(self.cfg, self.rec, data_end=data_end, final=final, grace=LIVE_GRACE_S)
+        self.results += self._camera_results(final, data_end)
         self._fill_tree()
         self._wrong_file_hint(final)
         overall = an.worst(r.status if r.status != "missing" else "fail" for r in self.results) if final else ""
@@ -417,7 +529,8 @@ class PitTab(QWidget):
             topics = [t for t in self.cfg.all_topics() if t != self.step_topic()]
             has_data = any(self.rec.get(t) for t in topics)
             long_enough = final or self._rec_seconds() >= 10.0
-            if long_enough and not has_data and all(r.status in ("missing", "waiting") for r in self.results):
+            motor = self.results[: len(self.cfg.checks)]  # camera results come after the motor checks
+            if long_enough and not has_data and all(r.status in ("missing", "waiting") for r in motor):
                 desc = config_description(self.cfg_path())
                 msg = (
                     "⚠ None of this file's signals are in the recording. Wrong checks file?"

@@ -24,6 +24,17 @@ defaults:
   in_order: true         # checks are expected in this order (like the pit test steps)
 
 # alias: NetworkTables topic (Kraken.java publishes HOT/<Subsystem>/<Device>/<Subsystem><Device><Value>)
+# Cameras: while recording, HOTWire also checks every camera HOTVision publishes (connected the
+# whole time, capture fps, no camera restarts or stalled frames, pictures arrive on its stream)
+# and HOTVision / the Jetson (heartbeat running, no new USB disconnects, not throttled).
+# List the cameras the robot must have, so a missing one fails instead of being skipped:
+cameras:
+  # expect: [FRONT, LEFT, BACK_LEFT, BACK_RIGHT]
+  min_fps: 30            # lowest capture fps allowed during the test
+  max_frame_age_s: 1.0   # frames stopped longer than this = fail
+  stream: true           # watch each camera's stream for a few seconds
+# cameras: false         # turns the camera checks off
+
 signals:
   intake_extend_pos:  HOT/Intake/Extend/IntakeExtendPosition
   intake_extend_amps: HOT/Intake/Extend/IntakeExtendSupply Current

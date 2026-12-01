@@ -20,6 +20,15 @@
 - [ ] Check on a real match log (FMS: auto + teleop split, event / match names).
 - [ ] Later: battery health per battery (internal resistance from voltage sag vs current, needs a battery ID per match), Signals tab cursors showing Ah / energy between them, CSV export, energy groups (YAML) for robots without Energy/* meters.
 
+## Pit Test tab: camera check
+- [x] **Cameras alive as part of the pit test** (built 2026-11-30, `pitcheck/cameras.py`; tested on the fake robot only). Still to do on the robot: check what `status/` really publishes, set `cameras: expect:` and `min_fps` in the robot's checks file, and see whether a still scene looks "frozen" on the stream (only a warning for now). Original note (user, 2026-11-30): when recording starts, check the cameras in the background and report each one as a pass/fail row in the pit test report, next to the motor checks. Per camera:
+  - alive: `/HOTVision/<cam>/connected` true and `capture_fps` near its setting (e.g. > 80 % of it) for the whole recording;
+  - no recent disconnects: `/HOTVision/events/usb_disconnects` doesn't go up during the recording, and HOTVision's last event isn't a disconnect within the last few minutes; Jetson heartbeat alive (`/HOTVision/heartbeat/seq` moving), no `throttled`, `vin_min_v` OK;
+  - status good: `/HOTVision/<cam>/status/...` (camera health from the `jetson-heartbeat` branch) says OK;
+  - picture really arrives: open each camera's overlay stream (`/stream/<cam>/<pipeline>`, gate `manual=True`) for a few seconds and check frames come in at a sane rate and aren't black / blown out (`StreamReader` quality stats). Close the streams when done (hard rule 5 / 7: also in `PitTab.shutdown`).
+  - Which cameras: the ones that have a `connected` topic (like the Cameras tab), or a list in `pit_checks.yaml` (e.g. a `cameras:` section with per-camera min fps), so a missing camera fails instead of being silently skipped.
+  - Save the camera results in `report.txt` / `report.json` with the rest; drop all camera subscriptions with the FMS like the other pit subscriptions. Check first what `status/` actually publishes on the robot.
+
 ## Cameras tab: image tuning (0.5.0)
 - [x] New layout: camera tiles fill the tab's height on the left (2 columns up to 4 cameras, 3 for 5-6), settings panel on the right. Click a tile to select it, double-click to stream only that one.
 - [x] Settings panel: exposure, gamma, contrast, brightness (Read from camera / Apply), Tune this camera / Tune all / Stop, before/now table (settings, tags per frame, capture fps, ambiguity, picture brightness and contrast, blown highlights, crushed shadows, score), Show before (picture from before tuning in the tile), Keep / Undo / Keep all / Undo all.

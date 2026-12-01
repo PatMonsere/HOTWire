@@ -208,9 +208,10 @@ class LogsTab(QWidget):
 
     # ------------------------------------------------------------ Driver Station logs
     def copy_ds_logs(self, manual: bool = False):
-        """Copies new DS logs from this laptop (local files only: no robot connection needed)."""
+        """Copies new DS logs from this laptop, and the pit tests of the hour before each match
+        log into its folder (local files only: no robot connection needed)."""
         s = self.ctx.settings
-        if self.ds_job is not None or (not manual and not s.copy_ds_logs):
+        if self.ds_job is not None:
             return
         self._last_ds = time.time()
         dev = self.device()
@@ -218,12 +219,18 @@ class LogsTab(QWidget):
         ctx = self.ctx
 
         def work(job):
-            return dslogs.copy_new(s.ds_log_dir, s.save_folder, name, s.in_use_seconds, s.ds_log_days)
+            pits = dslogs.copy_pit_tests(s.save_folder, name)
+            if not (manual or s.copy_ds_logs):
+                return [], pits
+            return dslogs.copy_new(s.ds_log_dir, s.save_folder, name, s.in_use_seconds, s.ds_log_days), pits
 
-        def done(res):
+        def done(out):
             self.ds_job = None
+            res, pits = out
             for c in res:
                 ctx.log(f"Driver Station log {c.action}: {c.src.name} -> {c.dest.parent}")
+            for c in pits:
+                ctx.log(f"Pit test {c.src.name} copied next to the match log: {c.dest.parent.parent}")
             if manual:
                 msg = f"Driver Station logs: {len(res)} copied or moved" if res else "Driver Station logs: up to date"
                 self.status.setText(msg)
