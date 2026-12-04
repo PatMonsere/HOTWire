@@ -12,6 +12,10 @@
 - [x] Bump `hotwire/__init__.py` `__version__`: now 0.3.0 (release v0.2.0 was built from `signals-tab` with 0.1.0 in it).
 - [x] Merge `signals-tab` into `main` (with release v0.3.0, 2026-11-24).
 
+## Next up (user, 2026-12-04)
+- [ ] **All of an event's logs in one folder**: today FMS match logs go to `<save>/SystemCore/<EVENT>/<MATCH>/` (`logsync.destination`), one folder per match. Put every log from the event in a single event folder instead. Create the folder when the first log from that event is pulled (not ahead of time), then save each later log from the same event into it.
+- [ ] **Save the camera calibrations after the pit test**: when a pit test finishes, save the cameras' current calibrations/settings (from HOTVision) into that pit test's folder (`<save>/PitTests/<stamp>/`), so each run records the camera setup it was tested with.
+
 ## Energy tab (0.6.0, idea from 1678's PowerSlice)
 - [x] Energy tab: robot logs in the save folder (newest first) with totals; the selected/newest log's per-subsystem energy (kJ, %, Ah, avg / peak W, auto / teleop), battery lowest / avg and time below 11 / 10 V, and a plot of energy / power / current per subsystem over time with the battery voltage below. Uses every `Energy/*` meter in the log.
 - [x] Log list range (today / last 2 days / last 7 days / last 10 or 25 logs / all) and a plot cursor with each part's kJ / W / A at that time (0.6.1).
