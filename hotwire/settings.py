@@ -91,6 +91,10 @@ class Settings:
     # Auto mode pulls only FMS match logs (event + match in the file name).
     # Practice logs stay on the robot until pulled in Manual mode.
     auto_match_logs_only: bool = True
+    # Event folder (Logs tab): while on, everything is saved under <save_folder>/<event_name>/
+    # (match folders, misc/<date>/, PitTests/, snapshots/, camera_settings/); see folders.py.
+    event_on: bool = False
+    event_name: str = ""
     in_use_seconds: int = 60  # a robot file modified this recently is "in use"
     start_minimized: bool = False  # minimized to the taskbar; closing the window quits
     pit_config: str = ""  # "" = <save_folder>/pit_checks.yaml
@@ -123,6 +127,12 @@ class Settings:
 
     def devices_of(self, kind: str) -> list[Device]:
         return [d for d in self.devices if d.kind == kind]
+
+    def event(self) -> str:
+        """The event folder's name while it's on, else ""."""
+        from hotwire.folders import safe_name
+
+        return safe_name(self.event_name) if self.event_on else ""
 
     def pit_config_path(self) -> Path:
         if self.pit_config:

@@ -38,11 +38,16 @@ from hotwire.ui.signals_tab import SignalsTab
 
 
 class MainWindow(QMainWindow):
+    def _update_title(self):
+        ev = self.ctx.settings.event()
+        self.setWindowTitle(f"HOTWire {__version__}" + (f"  ·  event folder: {ev}" if ev else ""))
+
     def __init__(self, ctx: AppContext):
         super().__init__()
         self.ctx = ctx
         self.quitting = False
-        self.setWindowTitle(f"HOTWire {__version__}")
+        self._update_title()
+        ctx.settings_changed.connect(self._update_title)
         self.setWindowIcon(make_icon())
         self.resize(1200, 820)
 

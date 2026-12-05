@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from hotwire import dslogs, logsync, sshconn
+from hotwire import dslogs, folders, logsync, sshconn
 from hotwire.ui.common import Job, status_color
 
 AUTO_RECHECK_S = 60  # while allowed, look for new files this often
@@ -92,11 +92,29 @@ class LogsTab(QWidget):
         self.disk_label = QLabel("Robot disk: ?")
         top.addWidget(self.disk_label)
         top.addStretch(1)
-        self.save_label = QLabel()
-        top.addWidget(self.save_label)
         btn_open = QPushButton("Open save folder")
         btn_open.clicked.connect(self._open_folder)
         top.addWidget(btn_open)
+
+        ev = QHBoxLayout()
+        self.cb_event = QCheckBox("Event folder:")
+        self.cb_event.setToolTip(
+            "Turn on at a competition: from now on everything HOTWire saves goes into one folder\n"
+            "inside the save folder: a folder per FMS match (robot log, .hoot, Driver Station log,\n"
+            "pit test), misc\\<date> for practice and other logs, PitTests, Jetson snapshots and\n"
+            "camera settings. Turn it off after the event."
+        )
+        self.event_combo = QComboBox()
+        self.event_combo.setEditable(True)
+        self.event_combo.setMinimumWidth(240)
+        self.event_combo.lineEdit().setPlaceholderText("event name, e.g. 2027 Midland")
+        self.event_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.save_label = QLabel()
+        self.save_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        ev.addWidget(self.cb_event)
+        ev.addWidget(self.event_combo)
+        ev.addSpacing(12)
+        ev.addWidget(self.save_label, 1)
 
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(["", "File", "Size", "Modified (robot clock)", "Status"])
@@ -148,6 +166,7 @@ class LogsTab(QWidget):
 
         lay = QVBoxLayout(self)
         lay.addLayout(top)
+        lay.addLayout(ev)
         lay.addLayout(sel)
         lay.addWidget(self.table, 1)
         lay.addLayout(btns)
@@ -160,6 +179,9 @@ class LogsTab(QWidget):
         self.btn_cancel.clicked.connect(self._cancel)
         self.rb_auto.toggled.connect(self._mode_changed)
         self.cb_delete.toggled.connect(self._delete_toggled)
+        self.cb_event.toggled.connect(self._event_changed)
+        self.event_combo.lineEdit().editingFinished.connect(self._event_changed)
+        self.event_combo.activated.connect(self._event_changed)
         ctx.robot_connected.connect(self._on_robot_connected)
         ctx.settings_changed.connect(self.load_settings)
 
@@ -182,7 +204,7 @@ class LogsTab(QWidget):
             if i >= 0:
                 self.dev_combo.setCurrentIndex(i)
         self.cb_delete.setChecked(s.delete_after_verify)
-        self.save_label.setText(f"Save to: {s.save_folder}")
+        self._show_event()
         self.timer.start(max(1, s.poll_seconds) * 1000)
 
     def device(self):
@@ -192,8 +214,46 @@ class LogsTab(QWidget):
         self.ctx.settings.delete_after_verify = on
         self.ctx.settings.save()
 
+    # ------------------------------------------------------------ event folder
+    def _show_event(self):
+        s = self.ctx.settings
+        names = folders.event_folders(s.save_folder, [d.name for d in s.devices])
+        for w in (self.cb_event, self.event_combo):
+            w.blockSignals(True)
+        self.event_combo.clear()
+        self.event_combo.addItems(names)
+        self.event_combo.setEditText(s.event_name)
+        self.cb_event.setChecked(s.event_on)
+        for w in (self.cb_event, self.event_combo):
+            w.blockSignals(False)
+        ev = s.event()
+        if ev:
+            self.save_label.setText(f"Saving to: {Path(s.save_folder) / ev}")
+            self.save_label.setStyleSheet("font-weight: bold;")
+        else:
+            self.save_label.setText(f"Saving to: {s.save_folder}")
+            self.save_label.setStyleSheet("")
+
+    def _event_changed(self, *_):
+        s = self.ctx.settings
+        name = folders.safe_name(self.event_combo.currentText())
+        on = self.cb_event.isChecked()
+        if on and not name:
+            QMessageBox.information(self, "Event folder", "Type the event's name first (it becomes the folder name).")
+            self.cb_event.blockSignals(True)
+            self.cb_event.setChecked(False)
+            self.cb_event.blockSignals(False)
+            on = False
+        if (on, name) == (s.event_on, s.event_name):
+            return
+        s.event_on, s.event_name = on, name
+        s.save()
+        self.ctx.log(f"Event folder: {Path(s.save_folder) / name}" if on else "Event folder off")
+        self.ctx.settings_changed.emit()  # also refreshes this tab and the window title
+
     def _open_folder(self):
-        p = Path(self.ctx.settings.save_folder)
+        s = self.ctx.settings
+        p = Path(s.save_folder) / s.event() if s.event() else Path(s.save_folder)
         p.mkdir(parents=True, exist_ok=True)
         os.startfile(str(p))  # noqa: S606 (Windows only)
 
@@ -217,12 +277,16 @@ class LogsTab(QWidget):
         dev = self.device()
         name = dev.name if dev else "SystemCore"
         ctx = self.ctx
+        event = s.event()
 
         def work(job):
-            pits = dslogs.copy_pit_tests(s.save_folder, name)
+            pits = dslogs.copy_pit_tests(s.save_folder, name, event=event)
             if not (manual or s.copy_ds_logs):
                 return [], pits
-            return dslogs.copy_new(s.ds_log_dir, s.save_folder, name, s.in_use_seconds, s.ds_log_days), pits
+            return (
+                dslogs.copy_new(s.ds_log_dir, s.save_folder, name, s.in_use_seconds, s.ds_log_days, event=event),
+                pits,
+            )
 
         def done(out):
             self.ds_job = None
@@ -317,7 +381,7 @@ class LogsTab(QWidget):
 
     def _is_new_practice(self, f: logsync.RemoteFile) -> bool:
         dev = self.device()
-        return not logsync.is_match_log(f) and not (dev and self.ctx.index.get(dev.name, f))
+        return not self._is_match(f) and not (dev and self.ctx.index.get(dev.name, f))
 
     def _select(self, pick):
         for row, f in enumerate(self.files):
@@ -379,6 +443,8 @@ class LogsTab(QWidget):
         self.row_state.clear()
         current: list[str] = []  # rel path of the file being downloaded (to mark it red if the job fails)
 
+        event = s.event()  # the folder in use when the sync started
+
         def still_allowed():
             return ctx.gate(manual=not auto).allowed
 
@@ -388,13 +454,14 @@ class LogsTab(QWidget):
                 fs = logsync.SSHRemoteFS(conn)
                 files = logsync.list_logs(fs, dev.log_dir, dev.log_exts, s.in_use_seconds)
                 job.progress.emit(("files", files, fs.disk(dev.log_dir)))
+                matches = logsync.match_logs(s.save_folder, dev.name, files, event)  # a match's .hoot goes with it
                 if only is not None:
                     keys = {f.rel for f in only}
                     targets = [f for f in files if f.rel in keys]
                 else:
                     targets = [f for f in files if not f.in_use and (delete or not ctx.index.get(dev.name, f))]
                     if s.auto_match_logs_only:
-                        targets = [f for f in targets if logsync.is_match_log(f)]
+                        targets = [f for f in targets if logsync.is_match_log(f) or matches.match_for(f)]
                 for i, f in enumerate(targets):
                     if job.cancel.is_set():
                         break
@@ -409,7 +476,8 @@ class LogsTab(QWidget):
 
                     try:
                         r = logsync.sync_file(
-                            fs, dev.name, f, s.save_folder, ctx.index, delete, s.speed_limit_kbps, prog, job.cancel
+                            fs, dev.name, f, s.save_folder, ctx.index, delete, s.speed_limit_kbps, prog, job.cancel,
+                            matches, event,
                         )
                     except logsync.Cancelled:
                         ctx.log(f"Cancelled: {f.rel}")
@@ -487,10 +555,16 @@ class LogsTab(QWidget):
         if text:
             self.status.setText(text)
 
+    def _is_match(self, f) -> bool:
+        m = getattr(self, "_matches", None)
+        return logsync.is_match_log(f) or (m is not None and m.match_for(f) is not None)
+
     def _show_files(self, files, disk):
         dev = self.device()
         checked = {f.rel for f in self.selected_files()} if self.files else set()
         self.files = files
+        # a match's .hoot counts as part of the match (by its start time; robot listing only, no disk)
+        self._matches = logsync.match_logs("", dev.name if dev else "", files)
         if disk:
             used, total = disk
             pct = 100 * used / total if total else 0
@@ -511,7 +585,7 @@ class LogsTab(QWidget):
                 st, color = "in use 🔒", "pending"
             elif dev and self.ctx.index.get(dev.name, f):
                 st, color = "✓ saved", "pass"
-            elif logsync.is_match_log(f):
+            elif self._is_match(f):
                 st, color = "new match log", "running"
             else:
                 st, color = "practice (manual)" if self.ctx.settings.auto_match_logs_only else "new", "info"

@@ -53,7 +53,7 @@ from PySide6.QtWidgets import (
 )
 
 from hotwire import camtune as ct
-from hotwire import jetson, sshconn
+from hotwire import folders, jetson, sshconn
 from hotwire.settings import data_dir
 from hotwire.streams import StreamReader, StreamStats, http_get_json, http_post_json
 from hotwire.ui.common import Job, STATUS_COLORS
@@ -390,7 +390,7 @@ class CamerasTab(QWidget):
         self.b_restore = QPushButton("Restore from file…")
         self.b_restore.setToolTip(
             "Send a saved set of camera settings back. HOTWire saves every camera's settings to "
-            "<save folder>/<Jetson>/camera_settings/ before it changes anything."
+            "<save folder>/<Jetson>/camera_settings/ (or <event folder>/camera_settings/) before it changes anything."
         )
         self.b_restore.clicked.connect(self.restore_from_file)
         tb2.addWidget(self.b_tune_same)
@@ -1077,7 +1077,8 @@ class CamerasTab(QWidget):
 
     # ------------------------------------------------------------ backup / restore (whole camera config)
     def _backup_dir(self, dev) -> Path:
-        return Path(self.ctx.settings.save_folder) / dev.name / "camera_settings"
+        s = self.ctx.settings
+        return folders.base(s.save_folder, dev.name, s.event()) / "camera_settings"
 
     def _backup_needed(self, dev) -> bool:
         """A backup before the first change since the last Keep/Undo (nothing pending yet)."""

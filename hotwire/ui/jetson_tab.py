@@ -364,12 +364,13 @@ class JetsonTab(QWidget):
         since = self._since_arg() if manual else self.state.get(f"last_snapshot_{dev.name}")
         s = self.ctx.settings
         started = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        event = s.event()
 
         def work(job):
             with sshconn.connect(dev, s) as conn:
                 # use the Jetson's clock for "since last snapshot"
                 rc, out, _ = conn.run("date '+%Y-%m-%d %H:%M:%S'")
-                folder = jetson.take_snapshot(conn, dev, s.save_folder, since)
+                folder = jetson.take_snapshot(conn, dev, s.save_folder, since, event)
                 return folder, out.strip() or started
 
         def done(res):

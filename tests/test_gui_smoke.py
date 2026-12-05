@@ -140,6 +140,24 @@ def test_gui_smoke(tmp_path):
         spin(1.5)
         assert w.pit_tab._step_uid is None  # only while the tab is visible (or recording)
         assert list((tmp_path / "save" / "PitTests").glob("*/report.txt"))
+        # event folder (Logs tab): saved in settings, shown in the title; Settings stays clean
+        lt = w.logs_tab
+        import hotwire.ui.logs_tab as logs_mod
+
+        shown = []
+        orig_info = logs_mod.QMessageBox.information
+        logs_mod.QMessageBox.information = lambda *a, **k: shown.append(a)  # no modal dialog offscreen
+        lt.cb_event.setChecked(True)  # no name yet: refused
+        logs_mod.QMessageBox.information = orig_info
+        assert shown
+        assert not ctx.settings.event_on and not lt.cb_event.isChecked()
+        lt.event_combo.setEditText("Test Event")
+        lt.cb_event.setChecked(True)
+        assert ctx.settings.event() == "Test Event" and "Test Event" in w.windowTitle()
+        assert "Test Event" in lt.save_label.text()
+        assert not w.settings_tab.is_dirty()
+        lt.cb_event.setChecked(False)
+        assert ctx.settings.event() == "" and "event" not in w.windowTitle()
         # competition lock closes NT
         ctx.set_lock(True)
         spin(1.5)

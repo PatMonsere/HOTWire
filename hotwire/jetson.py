@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from hotwire import folders
 from hotwire.settings import Device
 
 
@@ -39,15 +40,88 @@ def snapshot_commands(dev: Device, since: str | None) -> dict[str, str]:
     }
 
 
-def take_snapshot(conn, dev: Device, save_folder: str, since: str | None) -> Path:
+def take_snapshot(conn, dev: Device, save_folder: str, since: str | None, event: str = "") -> Path:
     stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    folder = Path(save_folder) / dev.name / "snapshots" / stamp
+    folder = folders.base(save_folder, dev.name, event) / "snapshots" / stamp
     folder.mkdir(parents=True, exist_ok=True)
     for fname, cmd in snapshot_commands(dev, since).items():
         rc, out, err = conn.run(cmd, timeout=60)
         text = out if rc == 0 else out + f"\n[command failed rc={rc}]\n{err}"
         (folder / fname).write_text(text, encoding="utf-8")
     return folder
+
+
+# ------------------------------------------------------------ setup saved with a pit test
+# What the cameras were set to for a pit test (and so for the matches after it): HOTVision's
+# live camera list (calibration K and D, camera transform, resolution, fps, image settings),
+# its saved config files, each camera's v4l2 controls, and the HOTVision version.
+# Read-only on the Jetson: GET requests and cat/ls/git log/v4l2-ctl -l over a short SSH session.
+SETUP_API = {
+    "cameras_live.json": "/api/cameras",  # what HOTVision runs now, with calibrations
+    "nt_status.json": "/api/nt/status",
+}
+SETUP_MAX_FILE = 1_000_000  # bytes: config files bigger than this are listed, not copied
+
+
+def setup_commands(dev: Device) -> dict[str, str]:
+    d = shlex.quote(dev.hotvision_dir)
+    svc = shlex.quote(dev.service)
+    return {
+        "setup.txt": (
+            f"echo '== date'; date; echo '== HOTVision version'; git -C {d} log -1 --format='%h %ci %s' 2>&1; "
+            f"git -C {d} rev-parse --abbrev-ref HEAD 2>&1; echo '== changed files'; git -C {d} status --short 2>&1 | head -30; "
+            f"echo '== config files'; ls -l --time-style=long-iso {d}/.config 2>&1; "
+            f"echo '== service'; systemctl show {svc} -p ActiveEnterTimestamp -p NRestarts 2>&1; "
+            "echo '== cameras'; ls -l /dev/v4l/by-id 2>&1; "
+            "echo '== jetson'; cat /etc/nv_tegra_release 2>&1; uname -r; uptime"
+        ),
+        "v4l2_controls.txt": (
+            "for c in /dev/v4l/by-id/*-video-index0; do [ -e \"$c\" ] || continue; "
+            "echo \"== $c\"; v4l2-ctl -d \"$c\" -l 2>&1; done"
+        ),
+        "config_files.txt": f"cd {d}/.config 2>/dev/null && find . -maxdepth 1 -type f -size -{SETUP_MAX_FILE // 1000}k -print",
+    }
+
+
+def save_setup(folder: Path, dev: Device, api_get=None, conn=None) -> list[str]:
+    """Saves the Jetson's camera setup into `folder` (made if needed). api_get(path) -> dict does a
+    HOTVision GET; conn is an open SSH connection (.run). Either may be None. Returns problems."""
+    folder.mkdir(parents=True, exist_ok=True)
+    problems: list[str] = []
+    if api_get is not None:
+        for fname, path in SETUP_API.items():
+            try:
+                (folder / fname).write_text(json.dumps(api_get(path), indent=1), encoding="utf-8")
+            except Exception as e:  # noqa: BLE001 (any network error: note it and go on)
+                problems.append(f"{path}: {e}")
+    if conn is not None:
+        cmds = setup_commands(dev)
+        names = []
+        for fname, cmd in cmds.items():
+            try:
+                rc, out, err = conn.run(cmd, timeout=30)
+            except Exception as e:  # noqa: BLE001
+                problems.append(f"{fname}: {e}")
+                continue
+            if fname == "config_files.txt":
+                names = [ln[2:] for ln in out.splitlines() if ln.startswith("./")]
+                continue
+            (folder / fname).write_text(out + (f"\n[rc={rc}] {err}" if rc else ""), encoding="utf-8")
+        cfg = folder / "config"
+        for n in names:
+            if "/" in n or n.startswith("."):
+                continue
+            try:
+                rc, out, err = conn.run(f"cat {shlex.quote(dev.hotvision_dir + '/.config/' + n)}", timeout=30)
+            except Exception as e:  # noqa: BLE001
+                problems.append(f"{n}: {e}")
+                continue
+            if rc == 0:
+                cfg.mkdir(exist_ok=True)
+                (cfg / n).write_text(out, encoding="utf-8")
+            else:
+                problems.append(f"{n}: {err.strip()[:100]}")
+    return problems
 
 
 # ------------------------------------------------------------ live health

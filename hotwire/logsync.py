@@ -21,10 +21,11 @@ import shlex
 import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Protocol
 
+from hotwire import folders
 from hotwire.settings import data_dir
 
 CHUNK = 256 * 1024
@@ -158,11 +159,106 @@ def is_match_log(rf: RemoteFile) -> bool:
     return bool(MATCH_RE.search(rf.rel))
 
 
-def destination(save_folder: str, device_name: str, rf: RemoteFile, today: str | None = None) -> Path:
+# CTRE names each .hoot file from the robot's LOCAL clock (2026-11-28_14-26-49.hoot), while
+# WPILIB_ names are UTC (WPILIB_20261128_192647.wpilog); both start within seconds of each other
+# when the Driver Station connects to new robot code.
+HOOT_RE = re.compile(r"^(\d{4})-(\d\d)-(\d\d)_(\d\d)-(\d\d)-(\d\d)\.hoot$")
+HOOT_MATCH_S = 30  # a .hoot that starts this close to a match log belongs to that match
+OFFSET_STEP_S = 900  # time zones are whole quarter hours
+
+
+def _parse(fmt_groups: tuple[str, ...]) -> datetime | None:
+    try:
+        t = datetime(*(int(g) for g in fmt_groups))
+    except ValueError:
+        return None
+    return t if t.year >= 2025 else None  # robot clock never set
+
+
+def wpilog_time(name: str) -> datetime | None:
+    """UTC start time (naive) from a WPILIB_/FRC_ name."""
+    m = WPILOG_RE.match(name)
+    if not m:
+        return None
+    d, t = m.group(1), m.group(2)
+    return _parse((d[:4], d[4:6], d[6:], t[:2], t[2:4], t[4:]))
+
+
+def hoot_time(name: str) -> datetime | None:
+    """Robot LOCAL start time (naive) from a CTRE .hoot name."""
+    m = HOOT_RE.match(name)
+    return _parse(m.groups()) if m else None
+
+
+def robot_utc_delta(wpilogs: list[datetime], hoots: list[datetime]) -> timedelta:
+    """UTC minus the robot's local time. Learned from the logs: a .hoot and a .wpilog of the same
+    robot run start within seconds, so the most common whole-quarter-hour gap between their names
+    (seen at least twice) is the robot's time zone. Else the laptop's (the robot is set to it)."""
+    votes: dict[int, int] = {}
+    for h in hoots:
+        for w in wpilogs:
+            d = (w - h).total_seconds()
+            q = round(d / OFFSET_STEP_S) * OFFSET_STEP_S
+            if abs(d - q) <= 10 and abs(q) <= 14 * 3600:
+                votes[q] = votes.get(q, 0) + 1
+    if votes:
+        q, n = max(votes.items(), key=lambda kv: kv[1])
+        if n >= 2:
+            return timedelta(seconds=q)
+    off = datetime.now().astimezone().utcoffset() or timedelta(0)
+    return -off
+
+
+@dataclass
+class MatchLogs:
+    """FMS match logs (from the robot's listing and the save folder), to put a match's .hoot files
+    in the match folder too."""
+
+    logs: list[tuple[datetime, str, str]]  # every .wpilog: (UTC start, EVENT, MATCH); "" for practice
+    utc_delta: timedelta  # UTC - robot local time
+
+    def match_for(self, rf: RemoteFile) -> tuple[str, str] | None:
+        """(EVENT, MATCH) for a .hoot whose nearest .wpilog (by start) is a match log that
+        started within HOOT_MATCH_S of it, else None."""
+        t = hoot_time(rf.name)
+        if t is None or not self.logs:
+            return None
+        t = t + self.utc_delta
+        gap, ev, mt = min(((abs((lt - t).total_seconds()), ev, mt) for lt, ev, mt in self.logs))
+        return (ev, mt) if gap <= HOOT_MATCH_S and ev else None
+
+
+def match_logs(save_folder: str, device_name: str, listed: list[RemoteFile], event: str = "") -> MatchLogs:
+    names = [rf.name for rf in listed]
+    base = folders.base(save_folder, device_name, event) if str(save_folder).strip() else None
+    if base is not None and base.is_dir():
+        names += [p.name for p in base.rglob("*.wpilog")] + [p.name for p in base.rglob("*.hoot")]
+    names = list(dict.fromkeys(names))
+    logs = []
+    for n in names:
+        m = WPILOG_RE.match(n)
+        t = wpilog_time(n)
+        if m and t is not None:
+            logs.append((t, (m.group(3) or "").upper(), (m.group(4) or "").upper()))
+    wts = [t for n in names if (t := wpilog_time(n)) is not None]
+    hts = [t for n in names if (t := hoot_time(n)) is not None]
+    return MatchLogs(logs, robot_utc_delta(wts, hts))
+
+
+def destination(
+    save_folder: str,
+    device_name: str,
+    rf: RemoteFile,
+    today: str | None = None,
+    matches: MatchLogs | None = None,
+    event: str = "",
+) -> Path:
     """Where a robot file is saved locally.
 
     WPILIB_<date>_<time>_<EVENT>_<Q12>.wpilog -> <save>/<device>/<EVENT>/<Q12>/
+    a .hoot that started with that match log  -> <save>/<device>/<EVENT>/<Q12>/<relative path>
     anything else                          -> <save>/<device>/<date>/<relative path>
+    With an event folder: <save>/<event>/<Q12>/ and <save>/<event>/misc/<date>/ (folders.py).
     The date (UTC, like the WPILIB_ names, so a session's files share a folder):
     - a WPILIB_/FRC_ name: the date in the name (set from the Driver Station's clock);
     - other files (CTRE .hoot): the UTC date the robot last wrote it. Their folder name comes
@@ -170,10 +266,12 @@ def destination(save_folder: str, device_name: str, rf: RemoteFile, today: str |
       old (the SystemCore has no clock battery). By the time a file is downloaded the clock is set;
     - else a date in the path, else today's (laptop) date.
     """
-    base = Path(save_folder) / device_name
     m = WPILOG_RE.match(rf.name)
     if m and m.group(3):
-        return base / m.group(3).upper() / m.group(4).upper() / rf.name
+        return folders.match_dir(save_folder, device_name, m.group(3).upper(), m.group(4).upper(), event) / rf.name
+    mm = matches.match_for(rf) if matches is not None else None
+    if mm:
+        return folders.match_dir(save_folder, device_name, mm[0], mm[1], event) / Path(*rf.rel.split("/"))
     dm = DATE_RE.search(rf.rel)
     if m:
         day = f"{m.group(1)[:4]}-{m.group(1)[4:6]}-{m.group(1)[6:]}"
@@ -183,7 +281,7 @@ def destination(save_folder: str, device_name: str, rf: RemoteFile, today: str |
         day = f"{dm.group(1)}-{dm.group(2)}-{dm.group(3)}"
     else:
         day = today or datetime.now().strftime("%Y-%m-%d")
-    return base / day / Path(*rf.rel.split("/"))
+    return folders.day_dir(save_folder, device_name, day, event) / Path(*rf.rel.split("/"))
 
 
 # --------------------------------------------------------------- index
@@ -291,11 +389,14 @@ def sync_file(
     speed_limit_kbps: int = 0,
     progress: ProgressCb | None = None,
     cancel: threading.Event | None = None,
+    matches: MatchLogs | None = None,
+    event: str = "",
 ) -> SyncResult:
-    """Download, verify against the robot's own hash, record, optionally delete."""
+    """Download, verify against the robot's own hash, record, optionally delete.
+    matches: the match logs, so a match's .hoot goes to its match folder (match_logs())."""
     if rf.in_use:
         return SyncResult(rf, None, False, False, "skipped: in use (being written)")
-    dest = destination(save_folder, device_name, rf)
+    dest = destination(save_folder, device_name, rf, matches=matches, event=event)
     existing = index.get(device_name, rf)
     if existing:
         local_sha = existing["sha256"]

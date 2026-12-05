@@ -10,6 +10,8 @@ Where a copy goes:
   - next to the robot log whose name time is within MATCH_WINDOW_S: <that folder>/ds/
     (also FMS match folders <save>/<device>/<EVENT>/<MATCH>/ds/)
   - otherwise <save>/<device>/<date from the name>/ds/, the same date folder as practice logs.
+With an event folder on, those are <save>/<event>/<MATCH>/ds/ and <save>/<event>/misc/<date>/ds/
+(folders.py), and pit tests come from <save>/<event>/PitTests/.
 A copy that was put in a date folder is moved next to its robot log once that is downloaded.
 Only copies: the originals stay (the Driver Station manages them). A file modified in the last
 `in_use_seconds` is still being written and is left for later.
@@ -29,6 +31,8 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+from hotwire import folders
 
 DEFAULT_DIR = r"C:\Users\Public\Documents\FIRSTDriverStation\Logs"
 DS_RE = re.compile(r"^FIRST_DS_(\d{8})_(\d{6})\.wpilog$")
@@ -57,9 +61,9 @@ def name_time(name: str) -> datetime | None:
         return None
 
 
-def robot_logs(save_folder: str | Path, device: str) -> list[tuple[datetime, Path]]:
-    """(time, folder) of every robot .wpilog already saved for this device."""
-    base = Path(save_folder) / device
+def robot_logs(save_folder: str | Path, device: str, event: str = "") -> list[tuple[datetime, Path]]:
+    """(time, folder) of every robot .wpilog already saved for this device (or in the event folder)."""
+    base = folders.base(save_folder, device, event)
     out = []
     if base.is_dir():
         for p in base.rglob("*.wpilog"):
@@ -69,7 +73,9 @@ def robot_logs(save_folder: str | Path, device: str) -> list[tuple[datetime, Pat
     return out
 
 
-def destination(save_folder: str | Path, device: str, name: str, robot: list[tuple[datetime, Path]]) -> Path:
+def destination(
+    save_folder: str | Path, device: str, name: str, robot: list[tuple[datetime, Path]], event: str = ""
+) -> Path:
     t = name_time(name)
     if t is not None:
         near = [(abs((rt - t).total_seconds()), folder) for rt, folder in robot]
@@ -77,7 +83,7 @@ def destination(save_folder: str | Path, device: str, name: str, robot: list[tup
         if near:
             return min(near, key=lambda x: x[0])[1] / "ds" / name
     day = t.strftime("%Y-%m-%d") if t else datetime.now().strftime("%Y-%m-%d")
-    return Path(save_folder) / device / day / "ds" / name
+    return folders.day_dir(save_folder, device, day, event) / "ds" / name
 
 
 def copy_new(
@@ -87,6 +93,7 @@ def copy_new(
     in_use_seconds: int = 60,
     days: int = 14,
     now: float | None = None,
+    event: str = "",
 ) -> list[DsCopy]:
     """Copies DS logs from the last `days` days that aren't saved yet. Returns what it did."""
     src_dir = Path(ds_dir)
@@ -94,7 +101,7 @@ def copy_new(
         return []
     now = time.time() if now is None else now
     oldest = datetime.fromtimestamp(now, timezone.utc).replace(tzinfo=None) - timedelta(days=days)
-    robot = robot_logs(save_folder, device)
+    robot = robot_logs(save_folder, device, event)
     done: list[DsCopy] = []
     for src in sorted(src_dir.glob("FIRST_DS_*.wpilog")):
         t = name_time(src.name)
@@ -106,10 +113,10 @@ def copy_new(
             continue
         if now - st.st_mtime < in_use_seconds:
             continue  # the DS is still writing it
-        dest = destination(save_folder, device, src.name, robot)
+        dest = destination(save_folder, device, src.name, robot, event)
         if dest.exists() and dest.stat().st_size == st.st_size:
             continue
-        fallback = destination(save_folder, device, src.name, [])
+        fallback = destination(save_folder, device, src.name, [], event)
         dest.parent.mkdir(parents=True, exist_ok=True)
         if fallback != dest and fallback.exists() and fallback.stat().st_size == st.st_size:
             os.replace(fallback, dest)  # its robot log arrived: move the copy next to it
@@ -130,13 +137,15 @@ def pit_time(folder: Path) -> datetime | None:
         return None
 
 
-def copy_pit_tests(save_folder: str | Path, device: str, window_s: float = PIT_WINDOW_S) -> list[DsCopy]:
+def copy_pit_tests(
+    save_folder: str | Path, device: str, window_s: float = PIT_WINDOW_S, event: str = ""
+) -> list[DsCopy]:
     """For each FMS match log: copies the newest pit test run saved within `window_s` before the
     log's start into <match folder>/pit/<stamp>/ (skipped if already there). Returns what it copied."""
     if not str(save_folder).strip():
         return []
-    pit_root = Path(save_folder) / "PitTests"
-    base = Path(save_folder) / device
+    pit_root = folders.pit_root(save_folder, event)
+    base = folders.base(save_folder, device, event)
     if not pit_root.is_dir() or not base.is_dir():
         return []
     runs = [(t, d) for d in pit_root.iterdir() if d.is_dir() and (t := pit_time(d)) is not None]

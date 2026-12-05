@@ -511,3 +511,43 @@ def test_2027_starter_checks():
         rec["/HOT/Pit/Drive/TotalAmps"].append((t, 4.0))  # ~ the real robot on 2026-11-28 (1.1 mAh per 1 s step)
     res = an.analyze(cfg, rec, final=True)
     assert all(r.status == "pass" for r in res), an.report_text(res)
+
+
+def test_match_hoot_goes_to_the_match_folder(tmp_path):
+    """A .hoot (named from the robot's LOCAL clock) that started with an FMS match log (UTC name)
+    goes to <EVENT>/<MATCH>/ too; practice ones stay in the date folder. The robot's time zone is
+    learned from the logs (here UTC-5, like the 2026-11-28 shop logs)."""
+    from datetime import timedelta
+
+    def rf(rel, mtime=1_790_000_000):
+        return logsync.RemoteFile("/l/" + rel, rel, 1, mtime)
+
+    listed = [
+        rf("WPILIB_20270315_141022_MIGA_Q12.wpilog"),
+        rf("2027-03-15_09-10-17/2027-03-15_09-10-24.hoot"),  # 14:10:24 UTC: Q12's run
+        rf("WPILIB_20270315_153000_MIGA_Q13.wpilog"),
+        rf("2027-03-15_10-29-58/2027-03-15_10-30-02.hoot"),  # Q13
+        rf("WPILIB_20270315_160000.wpilog"),  # a practice run 30 min later
+        rf("2027-03-15_11-00-01/2027-03-15_11-00-03.hoot"),
+        rf("2027-03-15_12-45-00/2027-03-15_12-45-01.hoot"),  # no wpilog near it
+    ]
+    m = logsync.match_logs(str(tmp_path), "SC", listed)
+    assert m.utc_delta == timedelta(hours=5)
+    dest = {f.name: logsync.destination("S", "SC", f, matches=m) for f in listed}
+    assert dest["2027-03-15_09-10-24.hoot"] == Path("S/SC/MIGA/Q12/2027-03-15_09-10-17/2027-03-15_09-10-24.hoot")
+    assert dest["2027-03-15_10-30-02.hoot"].parent.parent == Path("S/SC/MIGA/Q13")
+    assert dest["2027-03-15_11-00-03.hoot"].parts[2] != "MIGA"  # practice: the date folder
+    assert dest["2027-03-15_12-45-01.hoot"].parts[2] != "MIGA"
+    assert m.match_for(listed[1]) == ("MIGA", "Q12") and m.match_for(listed[0]) is None
+
+    # the match log was pulled (and deleted on the robot) before its .hoot: found in the save folder
+    saved = tmp_path / "SC" / "MIGA" / "Q12"
+    saved.mkdir(parents=True)
+    (saved / "WPILIB_20270315_141022_MIGA_Q12.wpilog").write_bytes(b"x")
+    m2 = logsync.match_logs(str(tmp_path), "SC", [listed[1]])
+    assert m2.match_for(listed[1]) == ("MIGA", "Q12")
+
+    # a practice .hoot right after a match log stays practice when its own .wpilog is nearer
+    near = [rf("WPILIB_20270315_141022_MIGA_Q12.wpilog"), rf("WPILIB_20270315_141045.wpilog"),
+            rf("2027-03-15_09-10-40/2027-03-15_09-10-44.hoot")]
+    assert logsync.match_logs("", "SC", near + listed).match_for(near[2]) is None

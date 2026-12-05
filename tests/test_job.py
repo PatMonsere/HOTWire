@@ -16,6 +16,7 @@ def test_fire_and_forget_job_callbacks_arrive():
 
     app = QApplication.instance() or QApplication([])
     got = []
+    others = set(Job._alive)  # jobs of earlier tests (e.g. a pit test's Jetson setup) may still run
     for i in range(20):  # no reference kept: before the fix some of these were lost
         Job(lambda job, i=i: i).start(lambda res: got.append(res))
     Job(lambda job: 1 / 0).start(None, lambda err: got.append("failed"))
@@ -26,4 +27,4 @@ def test_fire_and_forget_job_callbacks_arrive():
         time.sleep(0.01)
     assert sorted(x for x in got if x != "failed") == list(range(20))
     assert "failed" in got
-    assert not Job._alive  # released once delivered
+    assert not (Job._alive - others)  # released once delivered

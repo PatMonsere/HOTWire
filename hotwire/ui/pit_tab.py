@@ -35,13 +35,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from hotwire import folders, jetson, sshconn
 from hotwire.pitcheck import analyze as an
 from hotwire.pitcheck import cameras as cc
 from hotwire.pitcheck import config as pc
 from hotwire.pitcheck.recorder import Recorder, load_csv, save_csv
 from hotwire.pitcheck.wpilog import read_wpilog
-from hotwire.streams import StreamReader
-from hotwire.ui.common import status_color
+from hotwire.streams import StreamReader, http_get_json
+from hotwire.ui.common import Job, status_color
 
 # In the .exe (PyInstaller) bundled files live under sys._MEIPASS
 _BASE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2]))
@@ -343,6 +344,7 @@ class PitTab(QWidget):
         self.run_analysis(final=True)
         folder = self.save_run()
         self.ctx.log(f"Pit test: {an.summary(self.results)}; saved to {folder}")
+        self._save_jetson_setup(folder)
         self.ctx.notify.emit("HOTWire pit test", an.summary(self.results))
 
     def _live_update(self):
@@ -369,7 +371,8 @@ class PitTab(QWidget):
 
     def save_run(self) -> Path:
         stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-        folder = Path(self.ctx.settings.save_folder) / "PitTests" / stamp
+        s = self.ctx.settings
+        folder = folders.pit_root(s.save_folder, s.event()) / stamp
         folder.mkdir(parents=True, exist_ok=True)
         save_csv(self.rec, folder / "recording.csv")
         (folder / "report.txt").write_text(an.report_text(self.results), encoding="utf-8")
@@ -390,6 +393,35 @@ class PitTab(QWidget):
         if self.cfg and self.cfg.path and self.cfg.path.exists():
             shutil.copy(self.cfg.path, folder / "pit_checks.yaml")  # which limits were used
         return folder
+
+    def _save_jetson_setup(self, folder: Path):
+        """Saves the Jetson's camera calibrations and setup to <pit test>/jetson/ (in the background).
+        Only with camera checks on and a Jetson in Settings; read-only on the Jetson."""
+        s = self.ctx.settings
+        devs = s.devices_of("jetson")
+        if not devs or self.cfg is None or not self.cfg.cameras.enabled:
+            return
+        if not self.ctx.gate(manual=True, transfer=False).allowed:
+            return
+        dev, ctx = devs[0], self.ctx
+
+        def work(job):
+            def api_get(path):
+                return http_get_json(dev, s, path)
+
+            try:
+                with sshconn.connect(dev, s) as conn:
+                    return jetson.save_setup(folder / "jetson", dev, api_get, conn)
+            except Exception as e:  # noqa: BLE001 (no SSH: save what the web API gives)
+                return [f"SSH: {e}"] + jetson.save_setup(folder / "jetson", dev, api_get, None)
+
+        def done(problems):
+            if (folder / "jetson" / "cameras_live.json").exists():
+                ctx.log(f"Pit test: Jetson camera setup saved to {folder / 'jetson'}")
+            else:
+                ctx.log(f"Pit test: couldn't save the Jetson camera setup ({'; '.join(problems)[:200]})")
+
+        Job(work).start(done, lambda e: ctx.log(f"Pit test: couldn't save the Jetson camera setup ({e})"))
 
     # ------------------------------------------------------------ camera checks
     def _camera_start(self):
