@@ -239,17 +239,16 @@ def test_already_downloaded_then_delete(tmp_path):
 # ------------------------------------------------------------------ gate
 def test_gate():
     disabled = RobotState(nt_connected=True, known=True)
-    assert gate(disabled, False, manual=False).allowed
-    assert not gate(disabled, True, manual=True).allowed  # competition lock
+    assert gate(disabled, manual=False).allowed
     fms = RobotState(nt_connected=True, known=True, fms_attached=True)
-    assert not gate(fms, False, manual=True).allowed
-    assert not gate(fms, False, manual=True, transfer=False).allowed
+    assert not gate(fms, manual=True).allowed
+    assert not gate(fms, manual=True, transfer=False).allowed
     en = RobotState(nt_connected=True, known=True, enabled=True)
-    assert not gate(en, False, manual=True).allowed
-    assert gate(en, False, manual=True, transfer=False).allowed  # streams OK while enabled in pits
+    assert not gate(en, manual=True).allowed
+    assert gate(en, manual=True, transfer=False).allowed  # streams OK while enabled in pits
     unknown = RobotState(nt_connected=False)
-    assert not gate(unknown, False, manual=False).allowed
-    g = gate(unknown, False, manual=True)
+    assert not gate(unknown, manual=False).allowed
+    g = gate(unknown, manual=True)
     assert g.allowed and g.needs_confirm
 
 

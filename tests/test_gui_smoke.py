@@ -158,12 +158,6 @@ def test_gui_smoke(tmp_path):
         assert not w.settings_tab.is_dirty()
         lt.cb_event.setChecked(False)
         assert ctx.settings.event() == "" and "event" not in w.windowTitle()
-        # competition lock closes NT
-        ctx.set_lock(True)
-        spin(1.5)
-        assert not ctx.nt.connected
-        assert "LOCK" in w.badge.text()
-        ctx.set_lock(False)
         # Settings: a change shows the red "unsaved" bar until saved or undone
         se = w.settings_tab
         assert not se.is_dirty() and se.unsaved.isHidden()

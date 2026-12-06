@@ -258,7 +258,7 @@ class PitTab(QWidget):
 
     def _step_sync(self, state=None):
         st = state or self.ctx.state
-        want = (self.isVisible() or self.recorder is not None) and not st.fms_attached and not self.ctx.locked
+        want = (self.isVisible() or self.recorder is not None) and not st.fms_attached
         if want and self._step_uid is None:
             self._step_uid = self.ctx.nt.subscribe([self.step_topic()], periodic=0.1)
             self.step_timer.start(200)
@@ -351,7 +351,7 @@ class PitTab(QWidget):
         if self.recorder is None:
             return
         if not self.ctx.gate(manual=True, transfer=False).allowed:
-            self.ctx.log("Pit test: stopped (robot on field / lock)")
+            self.ctx.log("Pit test: stopped (robot on field)")
             self.stop_recording()
             return
         self._camera_tick()

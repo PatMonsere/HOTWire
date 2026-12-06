@@ -15,7 +15,6 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPlainTextEdit,
-    QPushButton,
     QScrollArea,
     QSplitter,
     QSystemTrayIcon,
@@ -51,7 +50,7 @@ class MainWindow(QMainWindow):
         self.setWindowIcon(make_icon())
         self.resize(1200, 820)
 
-        # --- header: robot state + competition lock
+        # --- header: robot state, battery, SystemCore, match
         head = QHBoxLayout()
         self.badge = QLabel("…")
         head.addWidget(self.badge)
@@ -64,11 +63,6 @@ class MainWindow(QMainWindow):
         self.match = QLabel("")
         head.addWidget(self.match)
         head.addStretch(1)
-        self.lock_btn = QPushButton()
-        self.lock_btn.setCheckable(True)
-        self.lock_btn.setMinimumWidth(220)
-        self.lock_btn.clicked.connect(lambda on: ctx.set_lock(on))
-        head.addWidget(self.lock_btn)
 
         self.tabs = QTabWidget()
         self.logs_tab = LogsTab(ctx)
@@ -121,13 +115,9 @@ class MainWindow(QMainWindow):
         menu = QMenu()
         a_show = QAction("Show HOTWire", self)
         a_show.triggered.connect(self.show_normal)
-        self.a_lock = QAction("Competition lock", self)
-        self.a_lock.setCheckable(True)
-        self.a_lock.triggered.connect(lambda on: ctx.set_lock(on))
         a_quit = QAction("Quit", self)
         a_quit.triggered.connect(lambda: self.quit())
         menu.addAction(a_show)
-        menu.addAction(self.a_lock)
         menu.addSeparator()
         menu.addAction(a_quit)
         self.tray.setContextMenu(menu)
@@ -137,21 +127,17 @@ class MainWindow(QMainWindow):
         self.tray.setToolTip("HOTWire")
         self.tray.show()
         ctx.notify.connect(lambda t, m: self.tray.showMessage(t, m, make_icon(), 5000))
-        ctx.lock_changed.connect(self._show_lock)
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
         self.timer.start(1000)
-        self._show_lock(ctx.locked)
         ctx.log(f"HOTWire {__version__} started. Save folder: {ctx.settings.save_folder}")
 
     # ------------------------------------------------------------ tick
     def _tick(self):
         s = self.ctx.settings
         st = self.ctx.update_state()
-        if self.ctx.locked:
-            text, color = "COMPETITION LOCK: no robot connections", STATUS_COLORS["fail"]
-        elif not st.nt_connected:
+        if not st.nt_connected:
             text, color = st.label, STATUS_COLORS["pending"]
         elif not st.known:
             text, color = st.label, STATUS_COLORS["warn"]
@@ -172,7 +158,7 @@ class MainWindow(QMainWindow):
             self.battery.setText(f"🔋 {v:.2f} V")
             self.battery.setStyleSheet(badge_style(STATUS_COLORS[bc]))
         ss = self.ctx.system_status
-        text_sc = ss.summary() if not self.ctx.locked and not st.fms_attached else ""
+        text_sc = ss.summary() if not st.fms_attached else ""
         self.syscore.setText(f"SystemCore: {text_sc}" if text_sc else "")
         self.syscore.setStyleSheet(badge_style(STATUS_COLORS["fail" if ss.problem() else "info"]) if text_sc else "")
         if ss.os_version:
@@ -185,16 +171,6 @@ class MainWindow(QMainWindow):
         nt = f"NT ({self.ctx.nt.backend}): {host}" if host else f"NT ({self.ctx.nt.backend})"
         self.match.setText(("  ".join(bits) + "   " if bits else "") + nt)
         self.tray.setToolTip(f"HOTWire: {text}")
-
-    def _show_lock(self, on: bool):
-        self.lock_btn.setChecked(self.ctx.settings.competition_lock)
-        self.a_lock.setChecked(self.ctx.settings.competition_lock)
-        if on:
-            self.lock_btn.setText("🔒 Competition lock ON")
-            self.lock_btn.setStyleSheet(badge_style(STATUS_COLORS["fail"]))
-        else:
-            self.lock_btn.setText("Competition lock: off")
-            self.lock_btn.setStyleSheet("")
 
     def show_tab(self, tab: QWidget) -> None:
         self.tabs.setCurrentWidget(self._tab_pages[tab])

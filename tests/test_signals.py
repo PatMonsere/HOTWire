@@ -112,7 +112,7 @@ def _tab(tmp_path):
     p = tmp_path / "rec.csv"
     save_csv({"/s/sine": list(zip(t, np.sin(t))), "/s/ramp": list(zip(t, t))}, p)
     s = Settings()
-    s.competition_lock = True  # no network in this test
+    s.nt_device = "none"  # no NT server to connect to: no network in this test
     ctx = AppContext(s)
     tab = SignalsTab(ctx)
     tab.resize(1200, 700)

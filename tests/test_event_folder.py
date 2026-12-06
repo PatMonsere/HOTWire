@@ -112,3 +112,14 @@ def test_save_setup(tmp_path):
     # no SSH: the web API part still works
     assert jetson.save_setup(tmp_path / "j2", dev, api_get, None) == ["/api/nt/status: 404"]
     assert (tmp_path / "j2" / "cameras_live.json").exists()
+
+
+def test_old_competition_lock_setting_is_ignored(tmp_path, monkeypatch):
+    """0.6.4 removed the Competition lock: a saved "competition_lock": true must not lock anything."""
+    monkeypatch.setenv("HOTWIRE_HOME", str(tmp_path))
+    Settings.path().parent.mkdir(parents=True, exist_ok=True)
+    Settings.path().write_text(json.dumps({"competition_lock": True, "poll_seconds": 7}), encoding="utf-8")
+    s = Settings.load()
+    assert s.poll_seconds == 7 and not hasattr(s, "competition_lock")
+    s.save()
+    assert "competition_lock" not in Settings.path().read_text(encoding="utf-8")

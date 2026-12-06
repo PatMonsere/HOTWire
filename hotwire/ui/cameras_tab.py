@@ -311,7 +311,6 @@ class CamerasTab(QWidget):
         self.tune_timer.setInterval(100)
         self.tune_timer.timeout.connect(self._tune_tick)
         ctx.settings_changed.connect(self._load_devices)
-        ctx.lock_changed.connect(lambda on: on and self.stop_all())
         self._load_devices()
 
     # ------------------------------------------------------------ panel
@@ -632,7 +631,7 @@ class CamerasTab(QWidget):
         want = self.cb_streams.isChecked() and allowed and not self.window().isMinimized()
         if self.cb_streams.isChecked() and not allowed:
             self.cb_streams.setChecked(False)
-            self.ctx.log("Cameras: streams stopped (robot on field / lock)")
+            self.ctx.log("Cameras: streams stopped (robot on field)")
         dev = self.device()
         for name, t in self.tiles.items():
             run = want and dev is not None and (self.solo is None or self.solo == name) and t.pipe.count() > 0
@@ -710,7 +709,7 @@ class CamerasTab(QWidget):
             self.sliders[k].setToolTip(f"{lo} .. {hi}")
 
     def _change_gate(self) -> bool:
-        """Settings changes: robot disabled, no FMS, no lock (asks if the state is unknown)."""
+        """Settings changes: robot disabled, no FMS (asks if the state is unknown)."""
         g = self.ctx.gate(manual=True, transfer=True)
         if not g.allowed:
             QMessageBox.warning(self, "Not allowed now", g.reason)

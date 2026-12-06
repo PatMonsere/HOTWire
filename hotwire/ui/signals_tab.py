@@ -7,7 +7,7 @@
 Sources: live robot NetworkTables (read-only subscriptions: the "/" topic tree
 only while this tab is visible, the plotted signals also while it's hidden so
 the plot has no hole; all stopped when the FMS is attached, the competition
-lock is on or NT drops), or a log file (.wpilog, HOTWire recording .csv).
+NT drops), or a log file (.wpilog, HOTWire recording .csv).
 """
 
 from __future__ import annotations
@@ -820,8 +820,6 @@ class SignalsTab(QWidget):
     # ================================================================== live
     def _live_allowed(self) -> str | None:
         """None if live is allowed, else the reason it's paused."""
-        if self.ctx.locked:
-            return "Competition lock: live signals off"
         if getattr(self.ctx.state, "fms_attached", False):
             return "Robot on the field (FMS): live signals paused"
         if not self.ctx.nt.connected:
@@ -847,7 +845,7 @@ class SignalsTab(QWidget):
 
     def _background_check(self, _state=None):
         """Once a second (app tick): while the tab is hidden, the plotted signals keep
-        recording only while live is allowed (no FMS, no lock, NT up) and a live source is used."""
+        recording only while live is allowed (no FMS, NT up) and a live source is used."""
         if self._listening and not self.isVisible() and (not self.is_live() or self._live_allowed()):
             self._stop_live()
 

@@ -466,7 +466,7 @@ class LogsTab(QWidget):
                     if job.cancel.is_set():
                         break
                     if not still_allowed():
-                        ctx.log("Stopped: robot state changed (enabled / on field / lock)")
+                        ctx.log("Stopped: robot state changed (enabled / on field)")
                         break
 
                     def prog(done, total, i=i, f=f):

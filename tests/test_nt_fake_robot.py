@@ -71,7 +71,7 @@ def test_state_and_gate_in_pits(pits):
     assert wait_for(lambda: reader.read().known)
     st = reader.read()
     assert st.ds_attached and not st.fms_attached and not st.enabled
-    assert gate(st, False, manual=False).allowed
+    assert gate(st, manual=False).allowed
     assert pits.connected_host == "127.0.0.1"
 
 
@@ -86,8 +86,8 @@ def test_fms_blocks(backend):
         assert wait_for(lambda: reader.read().known)
         st = reader.read()
         assert st.fms_attached and st.event == "TEST" and st.match == "Q12"
-        assert not gate(st, False, manual=True).allowed
-        assert not gate(st, False, manual=True, transfer=False).allowed
+        assert not gate(st, manual=True).allowed
+        assert not gate(st, manual=True, transfer=False).allowed
     finally:
         nt.stop()
         p.kill()
@@ -117,7 +117,7 @@ def test_topic_list(pits):
 
 
 def test_restart_keeps_subscriptions(pits):
-    """Competition lock stops and restarts the client: subscriptions must come back."""
+    """Stopping and restarting the client (Settings changes): subscriptions must come back."""
     reader = RobotStateReader(pits)
     assert wait_for(lambda: reader.read().known)
     pits.stop()

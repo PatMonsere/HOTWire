@@ -36,7 +36,7 @@ class PyntcoreClient:
         self._inst: ntcore.NetworkTableInstance | None = None
         self._lock = threading.Lock()
         self._values: dict[str, tuple[int, object]] = {}
-        # uid -> subscribe() arguments; kept across stop/start (competition lock)
+        # uid -> subscribe() arguments; kept across stop/start
         self._specs: dict[int, dict] = {}
         self._subs: dict[int, tuple[list, list[int]]] = {}  # uid -> (subscribers, listener handles)
         self._uid = 0

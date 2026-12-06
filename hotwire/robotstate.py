@@ -125,14 +125,12 @@ class Gate:
     needs_confirm: bool = False  # manual actions may proceed after the user confirms
 
 
-def gate(state: RobotState, competition_lock: bool, manual: bool, transfer: bool = True) -> Gate:
+def gate(state: RobotState, manual: bool, transfer: bool = True) -> Gate:
     """May HOTWire talk to the robot network right now?
 
     transfer=True for downloads/deletes (blocked while enabled too).
     transfer=False for read-only things like streams and Jetson health.
     """
-    if competition_lock:
-        return Gate(False, "Competition lock is on")
     if state.nt_connected and state.known and state.fms_attached:
         return Gate(False, "Robot is on the field (FMS attached)")
     if transfer and state.known and state.enabled:
