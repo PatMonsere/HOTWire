@@ -1,7 +1,7 @@
 # HOT 67 pit test checks for the 2026 "Rebuilt" robot (Rebuilt_Systemcore, branch pit_test_mode).
 #
 # How it works
-#   1. Plug in the tether, open HOTWire > Pit Test, press "Start recording".
+#   1. Plug in the tether, open HOTWire > Pit Test, press "Record manually" (or tick Auto with hold-to-run robot code).
 #   2. Run the robot's pit test routine (Utility mode, enable, driver 'back' button steps).
 #      Wait about 2 s between 'back' presses so each step's window can finish.
 #   3. Press "Stop & analyze". Each check below gets pass / warn / fail.

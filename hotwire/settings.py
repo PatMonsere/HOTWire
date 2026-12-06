@@ -96,6 +96,9 @@ class Settings:
     start_minimized: bool = False  # minimized to the taskbar; closing the window quits
     pit_config: str = ""  # "" = <save_folder>/pit_checks.yaml
     pit_recent: list[str] = field(default_factory=list)  # checks files picked on the Pit Test tab, newest first
+    # Pit Test: start recording when the robot starts its first step, stop when it finishes
+    # (robot code that publishes HOT/Pit/State; pitcheck/steps.py)
+    pit_auto_record: bool = True
     key_path: str = str(Path.home() / ".ssh" / "id_ed25519")
     nt_device: str = "SystemCore"  # NetworkTables server = this device's hosts
     nt_port: int = 5810

@@ -57,6 +57,7 @@ from ruamel.yaml import YAML
 
 from hotwire.nt4 import norm
 from hotwire.pitcheck import cameras as cam_checks
+from hotwire.pitcheck import steps as pit_steps
 
 EXPECT_KEYS = {
     "mah_max",
@@ -124,9 +125,19 @@ class PitConfig:
     def uses_steps(self) -> bool:
         return any(c.start_step for c in self.checks)
 
+    @property
+    def state_topic(self) -> str:
+        """The robot's pit test State topic, next to the step topic (pitcheck/steps.py)."""
+        return pit_steps.state_topic(self.step_topic)
+
     def all_topics(self) -> list[str]:
-        """Every topic to record (the step topic only if a check starts on a step)."""
-        return sorted(set(self.signals.values()) | ({self.step_topic} if self.uses_steps() else set()))
+        """Every topic to record (the step and state topics only if a check starts on a step)."""
+        extra = {self.step_topic, self.state_topic} if self.uses_steps() else set()
+        return sorted(set(self.signals.values()) | extra)
+
+    def robot_topics(self) -> set[str]:
+        """The step and state topics: status, not readings (never "no data" or "wrong file")."""
+        return {self.step_topic, self.state_topic}
 
 
 def yaml_rt() -> YAML:

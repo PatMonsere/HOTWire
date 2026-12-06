@@ -39,6 +39,7 @@ from hotwire import folders, jetson, sshconn
 from hotwire.pitcheck import analyze as an
 from hotwire.pitcheck import cameras as cc
 from hotwire.pitcheck import config as pc
+from hotwire.pitcheck import steps as ps
 from hotwire.pitcheck.recorder import Recorder, load_csv, save_csv
 from hotwire.pitcheck.wpilog import read_wpilog
 from hotwire.streams import StreamReader, http_get_json
@@ -49,6 +50,21 @@ _BASE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2]))
 EXAMPLE = _BASE / "examples" / "pit_checks.yaml"
 LIVE_GRACE_S = 0.5  # live: grade a check this long after its window ends (NT data arrives in batches)
 NUMERIC_TYPES = {"double", "float", "int", "boolean"}
+REC_TEXT = "●  Record manually"
+WAITING_TEXT = "Waiting for the robot to start its pit test (Auto)…"
+COLUMNS = ["Step", "Check", "Status", "Time", "Result", "Limit", "Note"]
+COL_STEP, COL_CHECK, COL_STATUS, COL_TIME, COL_RESULT, COL_LIMIT, COL_NOTE = range(len(COLUMNS))
+STATUS_TEXT = {
+    "pass": "✓ Pass",
+    "warn": "⚠ Warn",
+    "fail": "✖ Fail",
+    "running": "▶ Running",
+    "waiting": "○ Waiting",
+    "missing": "✖ Not seen",
+    "not run": "– Not run",
+    "info": "Info",
+    "pending": "… Pending",
+}
 
 
 def config_description(path: Path) -> str:
@@ -117,8 +133,20 @@ class PitTab(QWidget):
 
         # --- action row
         act = QHBoxLayout()
-        self.btn_rec = QPushButton("●  Start recording")
-        self.btn_rec.setStyleSheet("font-weight:600; padding:6px 14px;")
+        # Auto (default): record when the robot starts its pit test, stop when it finishes
+        self.cb_auto = QCheckBox("Auto: record when the robot starts its pit test")
+        self.cb_auto.setStyleSheet("font-weight:600;")
+        self.cb_auto.setToolTip(
+            "Recording starts by itself when the robot starts its first pit step (both triggers held)\n"
+            "and stops when it finishes or is stopped (robot code that publishes HOT/Pit/State).\n"
+            "Only while this tab is open. Older robot code: use Record manually."
+        )
+        self.cb_auto.setChecked(ctx.settings.pit_auto_record)
+        self.cb_auto.toggled.connect(self._auto_toggled)
+        act.addWidget(self.cb_auto)
+        act.addSpacing(12)
+        self.btn_rec = QPushButton(REC_TEXT)
+        self.btn_rec.setToolTip("Record by hand: for older robot code, or to record anything you run")
         self.btn_rec.clicked.connect(self.toggle_recording)
         self.btn_file = QPushButton("Analyze a log file…")
         self.btn_file.clicked.connect(self.analyze_file)
@@ -135,26 +163,34 @@ class PitTab(QWidget):
         act.addWidget(self.summary)
         self.rec_label = QLabel("")
 
-        # --- the robot's current pit step (2027 robot code publishes HOT/Pit/Step), live
+        # --- banner: the robot's pit step and state (HOT/Pit/Step, State, Held, ...; pitcheck/steps.py)
         self.step_label = QLabel("")
         fs = QFont()
         fs.setPointSize(14)
         fs.setBold(True)
         self.step_label.setFont(fs)
-        # theme colors, so it reads in light and dark mode
-        self.step_label.setStyleSheet(
-            "padding:4px 8px; border-radius:4px; background:palette(alternate-base); color:palette(text);"
-        )
-        self.step_label.setToolTip("The step the robot's Pit Test opmode is on (NT topic set by step_signal)")
+        self._banner_style("info")
+        self.step_label.setToolTip("The robot's Pit Test opmode: current step and state (NT topics next to step_signal)")
         self._step_uid = None
+        self.status = ps.PitStatus()
+        self._prev_state = ""
+        self.robot_steps: list[str] = []  # the robot's whole step list (HOT/Pit/Steps), once seen
+        self._auto_stop_at = 0.0  # stop the recording at this time (after finished / aborted)
         self.step_timer = QTimer(self)
         self.step_timer.timeout.connect(self._show_step)
         ctx.tick.connect(self._step_sync)  # subscribe while visible or recording; never with the FMS
 
-        # --- results + chart
+        # --- one row per check, planned ones too; a check's metrics open under it
         self.tree = QTreeWidget()
-        self.tree.setHeaderLabels(["Check / signal", "Status", "Value", "Limit", "Note"])
-        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.tree.setHeaderLabels(COLUMNS)
+        hdr = self.tree.header()
+        for col in range(len(COLUMNS) - 1):
+            hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        self.tree.setAlternatingRowColors(True)
+        self._expanded: set[int] = set()  # checks the user opened (kept across live refreshes)
+        self._auto_opened: set[int] = set()
+        self.tree.itemExpanded.connect(lambda it: self._expand_changed(it, True))
+        self.tree.itemCollapsed.connect(lambda it: self._expand_changed(it, False))
         self.tree.currentItemChanged.connect(lambda *_: self.plot_selected())
         self.chart = QChart()
         self.chart.legend().setAlignment(Qt.AlignmentFlag.AlignBottom)
@@ -188,6 +224,8 @@ class PitTab(QWidget):
         self._fill_cfg_combo(p)
         if not p.exists():
             self.cfg = None
+            self.results = []
+            self.tree.clear()
             self.cfg_label.setText("(not found)")
             self.errors.setText("No checks file yet. Click 'Edit checks…' to start from the example.")
             return
@@ -199,8 +237,14 @@ class PitTab(QWidget):
         self.cfg_label.setToolTip(str(p))
         self.errors.setText("\n".join(self.cfg.errors[:12]))
         self.hint.hide()
+        self._expanded.clear()
+        self._auto_opened.clear()
         if self.rec:
             self.run_analysis(final=self.recorder is None)
+        else:
+            self.results = []  # the planned rows of this file, all waiting
+            self._fill_tree()
+            self._update_hint()
 
     # -- choosing the checks file on this tab (saved to Settings → Pit checks file)
     def _fill_cfg_combo(self, current: Path):
@@ -256,11 +300,14 @@ class PitTab(QWidget):
     def step_topic(self) -> str:
         return self.cfg.step_topic if self.cfg else pc.DEFAULT_STEP_TOPIC
 
+    def status_topics(self) -> dict[str, str]:
+        return ps.topics(self.step_topic())
+
     def _step_sync(self, state=None):
         st = state or self.ctx.state
         want = (self.isVisible() or self.recorder is not None) and not st.fms_attached
         if want and self._step_uid is None:
-            self._step_uid = self.ctx.nt.subscribe([self.step_topic()], periodic=0.1)
+            self._step_uid = self.ctx.nt.subscribe(sorted(set(self.status_topics().values())), periodic=0.1)
             self.step_timer.start(200)
         elif not want:
             self._step_unsubscribe()
@@ -278,14 +325,71 @@ class PitTab(QWidget):
         v = self.ctx.nt.get(self.step_topic())
         return v if isinstance(v, str) else ""
 
-    def _show_step(self):
-        step = self.current_step()
-        if step:
-            self.step_label.setText(f"Robot pit step:  {step}")
-        elif self._step_uid is not None and self.ctx.nt.connected:
-            self.step_label.setText(f"Robot pit step:  (not published: {self.step_topic()})")
+    def _banner_style(self, status: str):
+        if status in ("info", ""):  # theme colors, so it reads in light and dark mode
+            self.step_label.setStyleSheet(
+                "padding:6px 10px; border-radius:4px; background:palette(alternate-base); color:palette(text);"
+            )
         else:
-            self.step_label.setText("Robot pit step:  (robot not connected)")
+            self.step_label.setStyleSheet(
+                f"padding:6px 10px; border-radius:4px; color:white; background:{status_color(status).name()};"
+            )
+
+    def read_status(self) -> ps.PitStatus:
+        if self._step_uid is None:
+            return ps.PitStatus()
+        tops = self.status_topics()
+        return ps.PitStatus.from_values(lambda k: self.ctx.nt.get(tops[k]))
+
+    def _show_step(self):
+        st = self.read_status()
+        self.status = st
+        if st.steps and st.steps != self.robot_steps:
+            self.robot_steps = list(st.steps)
+            self._update_hint()
+            self._fill_tree()
+        text, color = st.banner()
+        if not text:
+            if self._step_uid is not None and self.ctx.nt.connected:
+                text = f"Robot pit step:  (not published: {self.step_topic()})"
+            else:
+                text = "Robot pit step:  (robot not connected)"
+            color = "info"
+        self.step_label.setText(text)
+        self._banner_style(color)
+        self._auto_record(st)
+        self._show_waiting()
+
+    def _show_waiting(self):
+        """Auto on and nothing recorded yet: say HOTWire is waiting for the robot."""
+        waiting = self.cb_auto.isChecked() and self.recorder is None and not self.rec
+        if waiting:
+            self.rec_label.setText(WAITING_TEXT)
+        elif self.rec_label.text() == WAITING_TEXT:
+            self.rec_label.setText("")
+
+    def _auto_toggled(self, on: bool):
+        self.ctx.settings.pit_auto_record = on
+        self.ctx.settings.save()
+        self._show_waiting()
+
+    def _auto_record(self, st: ps.PitStatus):
+        """Start when the robot starts its first step, stop STOP_DELAY_S after it finishes."""
+        prev, self._prev_state = self._prev_state, st.state
+        if not self.cb_auto.isChecked():
+            self._auto_stop_at = 0.0
+            return
+        act = ps.auto_action(prev, st, self.recorder is not None)
+        if act == "start" and self.isVisible():
+            self.ctx.log("Pit test: the robot started its pit test: recording")
+            self.start_recording(auto=True)
+        elif act == "stop":
+            self._auto_stop_at = time.time() + ps.STOP_DELAY_S
+        if self._auto_stop_at and time.time() >= self._auto_stop_at:
+            self._auto_stop_at = 0.0
+            if self.recorder is not None:
+                self.ctx.log(f"Pit test: the robot's pit test {st.state or 'ended'}: stopping")
+                self.stop_recording()
 
     def showEvent(self, e):
         super().showEvent(e)
@@ -308,20 +412,31 @@ class PitTab(QWidget):
         else:
             self.stop_recording()
 
-    def start_recording(self):
+    def start_recording(self, auto: bool = False):
+        def refuse(title, msg):
+            if auto:
+                self.ctx.log(f"Pit test: not recording: {msg}")
+            else:
+                QMessageBox.warning(self, title, msg)
+
         if self.cfg is None or not self.cfg.signals:
-            QMessageBox.warning(self, "No checks", "Set up the checks file first (Edit checks…).")
+            refuse("No checks", "Set up the checks file first (Edit checks…).")
             return
         g = self.ctx.gate(manual=True, transfer=False)
         if not g.allowed:
-            QMessageBox.warning(self, "Not allowed now", g.reason)
+            refuse("Not allowed now", g.reason)
             return
         if not self.ctx.nt.connected:
-            QMessageBox.warning(self, "Robot not connected", "NetworkTables isn't connected to the robot.")
+            refuse("Robot not connected", "NetworkTables isn't connected to the robot.")
             return
-        # the step name is always recorded with the run (saved in recording.csv)
-        self.recorder = Recorder(self.ctx.nt, sorted(set(self.cfg.all_topics()) | {self.step_topic()}))
+        self._auto_stop_at = 0.0
+        # the step name and state are always recorded with the run (saved in recording.csv)
+        self.recorder = Recorder(self.ctx.nt, sorted(set(self.cfg.all_topics()) | self.cfg.robot_topics()))
         self.recorder.start()
+        self.rec, self.results = {}, []
+        self._expanded.clear()
+        self._auto_opened.clear()
+        self._fill_tree()
         self._camera_start()
         self.rec_source = "live"
         self.btn_rec.setText("■  Stop && analyze")
@@ -338,7 +453,7 @@ class PitTab(QWidget):
         self.rec = self.recorder.snapshot()
         self.rec.update(self._camera_stop())
         self.recorder = None
-        self.btn_rec.setText("●  Start recording")
+        self.btn_rec.setText(REC_TEXT)
         self.btn_file.setEnabled(True)
         self.btn_learn.setEnabled(True)
         self.run_analysis(final=True)
@@ -361,7 +476,9 @@ class PitTab(QWidget):
         n = sum(len(v) for v in self.rec.values())
         t = self.recorder.now() - self.recorder.t_start_us / 1e6
         silent = [
-            k for k, v in self.rec.items() if not v and k != self.step_topic() and not k.startswith(cc.NT_ROOT + "/")
+            k
+            for k, v in self.rec.items()
+            if not v and k not in self.cfg.robot_topics() and not k.startswith(cc.NT_ROOT + "/")
         ]
         self.rec_label.setText(
             f"Recording {t:5.1f} s · {n} samples"
@@ -384,6 +501,9 @@ class PitTab(QWidget):
                 "status": r.status,
                 "start": r.start,
                 "end": r.end,
+                "step_end": r.step_end,  # when the robot ended the step (step done / timed out / next step)
+                "step_how": r.step_how,
+                "step_time_s": (r.step_end - r.start) if r.start is not None and r.step_end is not None else None,
                 "note": r.note,
                 "metrics": [asdict(m) for m in r.metrics],
             }
@@ -526,13 +646,13 @@ class PitTab(QWidget):
             return
         try:
             if path.lower().endswith(".wpilog"):
-                rec, _types = read_wpilog(path, self.cfg.all_topics(), string_topics=[self.step_topic()])
+                rec, _types = read_wpilog(path, self.cfg.all_topics(), string_topics=sorted(self.cfg.robot_topics()))
             else:
                 rec = load_csv(Path(path))
         except Exception as e:
             QMessageBox.warning(self, "Can't read file", str(e))
             return
-        missing = [t for t in self.cfg.all_topics() if not rec.get(t) and t != self.step_topic()]
+        missing = [t for t in self.cfg.all_topics() if not rec.get(t) and t not in self.cfg.robot_topics()]
         self.rec = rec
         self.rec_source = path
         self.run_analysis(final=True)
@@ -548,17 +668,20 @@ class PitTab(QWidget):
         self.results = an.analyze(self.cfg, self.rec, data_end=data_end, final=final, grace=LIVE_GRACE_S)
         self.results += self._camera_results(final, data_end)
         self._fill_tree()
-        self._wrong_file_hint(final)
+        self._update_hint(final)
         overall = an.worst(r.status if r.status != "missing" else "fail" for r in self.results) if final else ""
         txt = an.summary(self.results)
         self.summary.setText((f"{overall.upper()}  ·  " if overall else "") + txt)
         self.summary.setStyleSheet(f"color:{status_color(overall or 'running').name()};")
 
-    def _wrong_file_hint(self, final: bool):
-        """No check found its signals: most likely the checks file is for another robot."""
+    def _update_hint(self, final: bool = False):
+        """Wrong checks file? None of its signals in the recording, or its steps don't match the
+        robot's step list."""
         msg = ""
-        if self.cfg is not None and self.rec and self.results:
-            topics = [t for t in self.cfg.all_topics() if t != self.step_topic()]
+        if self.cfg is not None:
+            msg = ps.steps_mismatch(self.robot_steps, [c.start_step for c in self.cfg.checks if c.start_step])
+        if self.cfg is not None and self.rec and self.results and not msg:
+            topics = [t for t in self.cfg.all_topics() if t not in self.cfg.robot_topics()]
             has_data = any(self.rec.get(t) for t in topics)
             long_enough = final or self._rec_seconds() >= 10.0
             motor = self.results[: len(self.cfg.checks)]  # camera results come after the motor checks
@@ -577,27 +700,122 @@ class PitTab(QWidget):
             return 0.0
         return self.recorder.now() - self.recorder.t_start_us / 1e6
 
+    # ------------------------------------------------------------ table
+    def planned_rows(self) -> list[tuple[str, str, int | None, str]]:
+        """Every row to show, before and during a run: (step, check name, result index or None,
+        robot step name). One row per check in the file's order; the robot's steps that no check
+        covers get a "No checks" row in their place; then the camera rows."""
+        if self.cfg is None:
+            return []
+        rows: list[tuple[str, str, int | None, str]] = []
+        robot = list(self.robot_steps)
+        covered = {i for i, rs in enumerate(robot) for c in self.cfg.checks if c.start_step and rs.startswith(c.start_step)}
+        pending = [(ps.step_number(rs), rs) for i, rs in enumerate(robot) if i not in covered]
+
+        def flush(before: int | None):
+            while pending and (before is None or (pending[0][0] and pending[0][0][0] < before)):
+                num, rs = pending.pop(0)
+                rows.append((f"{num[0]}/{num[1]}" if num else "", rs.split(" ", 1)[-1], None, rs))
+
+        for i, c in enumerate(self.cfg.checks):
+            num = ps.step_number(c.start_step or "")
+            if num:
+                flush(num[0])
+            name = next((rs for rs in robot if c.start_step and rs.startswith(c.start_step)), "")
+            rows.append((c.start_step or "–", c.name, i, name))
+        flush(None)
+        n = len(self.cfg.checks)
+        cams = self.results[n:]
+        if cams:
+            rows += [("–", r.check.name, n + k, "") for k, r in enumerate(cams)]
+        elif self.cfg.cameras.enabled:
+            names = [f"Camera {c}" for c in self.cfg.cameras.expect] or ["Cameras"]
+            rows += [("–", name, None, "") for name in names + [cc.JETSON_NAME]]
+        return rows
+
+    def _step_time(self, r: an.CheckResult) -> str:
+        if r.start is None:
+            return ""
+        if r.step_end is not None:
+            return f"{r.step_end - r.start:.1f} s"
+        if r.status == "running" and self.recorder is not None:
+            return f"{max(self.recorder.now() - r.start, 0.0):.1f} s"
+        return ""
+
+    @staticmethod
+    def _key_metric(r: an.CheckResult) -> an.Metric | None:
+        """The metric that decided the check (worst first), for the Result / Limit columns."""
+        ms = [m for m in r.metrics if m.value is not None] or r.metrics
+        return max(ms, key=lambda m: an.ORDER.get(m.status, 0), default=None)
+
+    def _expand_changed(self, it: QTreeWidgetItem, on: bool):
+        key = it.data(0, Qt.ItemDataRole.UserRole)
+        if key and key[1] is None and not self._filling:
+            (self._expanded.add if on else self._expanded.discard)(key[0])
+
+    _filling = False
+
     def _fill_tree(self):
         cur = self.tree.currentItem()
         cur_key = cur.data(0, Qt.ItemDataRole.UserRole) if cur else None
+        self._filling = True
         self.tree.clear()
-        for i, r in enumerate(self.results):
-            top = QTreeWidgetItem([r.check.name, r.status, "", "", r.note])
-            top.setData(0, Qt.ItemDataRole.UserRole, (i, None))
-            top.setForeground(1, status_color(r.status))
-            f = top.font(1)
-            f.setBold(True)
-            top.setFont(1, f)
-            for m in r.metrics:
-                v = "-" if m.value is None else f"{m.value:.3g}"
-                ch = QTreeWidgetItem([f"{m.signal} · {m.kind}", m.status, v, m.limit, m.detail])
-                ch.setData(0, Qt.ItemDataRole.UserRole, (i, m.signal))
-                ch.setForeground(1, status_color(m.status))
-                top.addChild(ch)
+        bold = QFont(self.tree.font())
+        bold.setBold(True)
+        for step, name, i, robot_name in self.planned_rows():
+            r = self.results[i] if i is not None and i < len(self.results) else None
+            status = r.status if r else ("" if i is None and robot_name else "waiting")
+            km = self._key_metric(r) if r else None
+            cols = [""] * len(COLUMNS)
+            cols[COL_STEP], cols[COL_CHECK] = step, name
+            cols[COL_STATUS] = STATUS_TEXT.get(status, status) if status else "○ No checks"
+            if r:
+                cols[COL_TIME] = self._step_time(r)
+                if km is not None:
+                    cols[COL_RESULT] = f"{km.kind} {an._fmt(km.value)}" if km.value is not None else km.kind
+                    cols[COL_LIMIT] = km.limit
+                cols[COL_NOTE] = r.note or (km.detail if km else "")
+            top = QTreeWidgetItem(cols)
+            top.setData(0, Qt.ItemDataRole.UserRole, (i, None) if i is not None else None)
+            if robot_name:
+                top.setToolTip(COL_STEP, f"Robot step: {robot_name}")
+                top.setToolTip(COL_CHECK, f"Robot step: {robot_name}")
+            top.setForeground(COL_STATUS, status_color(status or "pending"))
+            top.setFont(COL_STATUS, bold)
+            if not status:  # a robot step without checks: grey
+                for col in range(len(COLUMNS)):
+                    top.setForeground(col, status_color("pending"))
+            if status == "running":  # the step the robot is on now
+                tint = QColor(status_color("running"))
+                tint.setAlpha(45)
+                for col in range(len(COLUMNS)):
+                    top.setBackground(col, tint)
+                    top.setFont(col, bold)
+            if r:
+                for m in r.metrics:
+                    v = "-" if m.value is None else f"{m.value:.3g}"
+                    ch = [""] * len(COLUMNS)
+                    ch[COL_CHECK], ch[COL_STATUS] = f"{m.signal} · {m.kind}", STATUS_TEXT.get(m.status, m.status)
+                    ch[COL_RESULT], ch[COL_LIMIT], ch[COL_NOTE] = v, m.limit, m.detail
+                    it = QTreeWidgetItem(ch)
+                    it.setData(0, Qt.ItemDataRole.UserRole, (i, m.signal))
+                    it.setForeground(COL_STATUS, status_color(m.status))
+                    top.addChild(it)
             self.tree.addTopLevelItem(top)
-            top.setExpanded(r.status in ("fail", "warn", "running"))
-            if cur_key and cur_key[0] == i and cur_key[1] is None:
-                self.tree.setCurrentItem(top)
+            if i is not None and r is not None:
+                # a failed or warned check opens once by itself; after that the user decides
+                if r.status in ("fail", "warn") and i not in self._auto_opened and (self.recorder is None or r.status == "fail"):
+                    self._auto_opened.add(i)
+                    self._expanded.add(i)
+                top.setExpanded(i in self._expanded)
+            if cur_key and i is not None and cur_key[0] == i:
+                if cur_key[1] is None:
+                    self.tree.setCurrentItem(top)
+                else:
+                    for k in range(top.childCount()):
+                        if top.child(k).data(0, Qt.ItemDataRole.UserRole) == cur_key:
+                            self.tree.setCurrentItem(top.child(k))
+        self._filling = False
 
     def plot_selected(self):
         self.chart.removeAllSeries()
@@ -606,7 +824,11 @@ class PitTab(QWidget):
         it = self.tree.currentItem()
         if it is None or self.cfg is None:
             return
-        i, sig = it.data(0, Qt.ItemDataRole.UserRole)
+        key = it.data(0, Qt.ItemDataRole.UserRole)
+        if not key or key[0] >= len(self.results):
+            self.chart.setTitle("")
+            return
+        i, sig = key
         r = self.results[i]
         if r.start is None:
             self.chart.setTitle(f"{r.check.name}: not seen")

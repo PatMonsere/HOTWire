@@ -74,7 +74,7 @@ TOPICS["/HOTVision/events/event_count"] = "double"
 TOPICS["/HOTVision/events/usb_disconnects"] = "double"
 # Topic properties, like a WPILib unit topic publishes ("unit" = the unit's name)
 PROPERTIES = {"/HOT/Robot/BatteryVoltage": {"unit": "volt"}}
-TYPE_IDS = {"boolean": 0, "double": 1, "int": 2, "float": 3, "string": 4, "struct:ControlWord": 5,
+TYPE_IDS = {"boolean": 0, "double": 1, "int": 2, "float": 3, "string": 4, "string[]": 20, "struct:ControlWord": 5,
             "proto:mrc.proto.ProtobufControlData": 5}  # fmt: skip
 
 # --system: the SystemCore OS's own server (port 6810), which runs without robot code
@@ -218,6 +218,40 @@ def pit_step(c: float) -> str:
     if n == 0:
         return "press d-pad right to start"
     return f"{n}/{len(PIT_STEPS)} {PIT_STEPS[n - 1][1]} (running)"
+
+
+# --pit-status: the hold-to-run pit test (2027_Biocore_Base TODO) also publishes its step list,
+# state and dead-man next to the step name (hotwire/pitcheck/steps.py)
+PIT_STATUS_TOPICS = {
+    "/HOT/Pit/Steps": "string[]",
+    "/HOT/Pit/State": "string",
+    "/HOT/Pit/Held": "boolean",
+    "/HOT/Pit/StepIndex": "int",
+    "/HOT/Pit/StepCount": "int",
+}
+DONE_S = 0.15  # "step done" shows this long before the next step starts
+
+
+def pit_status(c: float, pause: bool = False) -> dict:
+    """The hold-to-run pit test's topics at cycle time c. pause: the operator lets go of the
+    triggers in step 2 for 0.5 s (paused, then the step restarts)."""
+    n_steps = len(PIT_STEPS)
+    names = [f"{i + 1}/{n_steps} {name}" for i, (_, name) in enumerate(PIT_STEPS)]
+    n = sum(1 for ts, _ in PIT_STEPS if c >= ts)
+    v = {"/HOT/Pit/Steps": names, "/HOT/Pit/StepCount": n_steps, "/HOT/Pit/StepIndex": n}
+    ends = [ts for ts, _ in PIT_STEPS[1:]] + [DRIVE_END]
+    if n == 0 or c >= CYCLE - 0.5:
+        state, step, held = "idle", "", False
+    elif c >= DRIVE_END + DONE_S:
+        state, step, held = "finished", names[-1], False
+    else:
+        step = names[n - 1]
+        state = "step done" if c >= ends[n - 1] - DONE_S else "running"
+        held = True
+        if pause and n == 2 and INDEX_ON + 0.5 <= c < INDEX_ON + 1.0:
+            state, held = "paused", False
+    v.update({"/HOT/Pit/Step": step, "/HOT/Pit/State": state, "/HOT/Pit/Held": held})
+    return v
 
 
 class Client(threading.Thread):
@@ -469,9 +503,16 @@ def main():
     ap.add_argument("--enabled", action="store_true", help="pretend the robot is enabled")
     ap.add_argument("--system", action="store_true", help="be the SystemCore OS server (port 6810) instead")
     ap.add_argument("--no-code", action="store_true", help="--system: robot code isn't running")
+    ap.add_argument("--pit-status", action="store_true", help="hold-to-run pit test: also publish HOT/Pit/State, Steps, Held, ...")
+    ap.add_argument("--pit-pause", action="store_true", help="--pit-status: the operator lets go during step 2")
+    ap.add_argument("--pit-start", type=float, default=0.0, help="start this many seconds into the 36 s pit cycle")
     args = ap.parse_args()
     if args.system:
         return system_main(args)
+    if args.pit_status:
+        for name, typ in PIT_STATUS_TOPICS.items():
+            TOPICS[name] = typ
+            IDS.setdefault(name, max(IDS.values()) + 1)
     word = control_word(args.enabled, args.fms, mode=2 if args.fms else 3)
     state = {"clients": [], "values": {}}
     state["values"].update(
@@ -497,12 +538,14 @@ def main():
     cam_settings = fake_start_settings()
     if args.web_port:
         start_fake_hotvision(args.web_port, cam_settings)
-    t_start = time.monotonic()
+    t_start = time.monotonic() - args.pit_start
     last_ctrl = 0.0
     last_seq, n_events = -1, 0
     while True:
         t = time.monotonic() - t_start
         vals = pit_signals(t)
+        if args.pit_status:
+            vals.update(pit_status(t % CYCLE, args.pit_pause))
         for cam in FAKE_CAMS:
             vals[f"/HOTVision/{cam}/connected"] = True
             vals[f"/HOTVision/{cam}/apriltag/latency"] = 18.0

@@ -17,11 +17,12 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from hotwire.pitcheck import steps as pit_steps
 from hotwire.pitcheck.config import Check, PitConfig, yaml_rt
 
 Recording = dict[str, list[tuple[float, float]]]
 DT = 0.01  # resample step, seconds
-ORDER = {"pass": 0, "info": 0, "pending": 1, "warn": 2, "fail": 3}
+ORDER = {"pass": 0, "info": 0, "pending": 1, "not run": 2, "warn": 2, "fail": 3}
 
 
 @dataclass
@@ -37,11 +38,13 @@ class Metric:
 @dataclass
 class CheckResult:
     check: Check
-    status: str  # waiting | running | pass | warn | fail | missing
+    status: str  # waiting | running | pass | warn | fail | missing | not run
     start: float | None = None
     end: float | None = None
     metrics: list[Metric] = field(default_factory=list)
     note: str = ""
+    step_end: float | None = None  # when the robot ended this step (step done / timed out / next step)
+    step_how: str = ""  # "step done" | "timed out" | "" (unknown: older robot code, or still running)
 
 
 # ------------------------------------------------------------ helpers
@@ -87,6 +90,41 @@ def find_step_start(ser, prefix: str, after: float) -> float | None:
             return t
         prev_ok = ok
     return None
+
+
+def _changes(ser, after: float, before: float):
+    """(t, v) samples with after <= t < before."""
+    times = [p[0] for p in ser]
+    i = bisect.bisect_left(times, after)
+    j = bisect.bisect_left(times, before)
+    return ser[i:j]
+
+
+def step_attempt(step_ser, state_ser, prefix: str, first: float) -> tuple[float, float | None, str]:
+    """The robot's LAST full attempt at a step that first started at `first`:
+    (start, end, how it ended). Letting go of the dead-man pauses the step and holding again
+    restarts it, so the start is the last time State became "running" while on this step.
+    The end is the first "step done" / "timed out" / "finished" / "aborted" after that, else when
+    the step name changed. Without State (older robot code): (first, step change, "")."""
+    times = [p[0] for p in step_ser]
+    leave = None
+    for t, v in step_ser[bisect.bisect_right(times, first):]:
+        if not (isinstance(v, str) and v.startswith(prefix)):
+            leave = t
+            break
+    if not state_ser:
+        return first, leave, ""
+    limit = leave if leave is not None else math.inf
+    start = first
+    prev = _value_at(state_ser, first - 1e-9)
+    for t, v in _changes(state_ser, first, limit):
+        if v == pit_steps.RUNNING and prev != pit_steps.RUNNING:
+            start = t
+        prev = v
+    for t, v in _changes(state_ser, start, limit):
+        if v in (pit_steps.STEP_DONE, pit_steps.TIMED_OUT, pit_steps.FINISHED, pit_steps.ABORTED):
+            return start, t, v if v in (pit_steps.STEP_DONE, pit_steps.TIMED_OUT) else ""
+    return start, leave, ""
 
 
 def step_at(ser, t: float) -> str:
@@ -220,13 +258,23 @@ def analyze(
         data_end = max((s[-1][0] for s in rec.values() if s), default=0.0)
     results: list[CheckResult] = []
     after = -math.inf
+    step_ser = rec.get(cfg.step_topic, [])
+    state_ser = [p for p in rec.get(cfg.state_topic, []) if isinstance(p[1], str)]
+    aborted = any(v == pit_steps.ABORTED for _, v in state_ser)
     for chk in cfg.checks:
+        step_end, how = None, ""
         if chk.start_step:
-            t0 = find_step_start(rec.get(cfg.step_topic, []), chk.start_step, after)
+            first = find_step_start(step_ser, chk.start_step, after)
+            t0 = first
+            if first is not None:
+                t0, step_end, how = step_attempt(step_ser, state_ser, chk.start_step, first)
         else:
-            t0 = find_start(rec.get(cfg.topic(chk.start_when.signal), []), chk.start_when, after)
+            first = t0 = find_start(rec.get(cfg.topic(chk.start_when.signal), []), chk.start_when, after)
         if t0 is None:
-            results.append(CheckResult(chk, "missing" if final else "waiting", note=f"never saw {chk.start_text()}"))
+            if final and aborted:
+                results.append(CheckResult(chk, "not run", note="the robot's pit test was stopped before this step"))
+            else:
+                results.append(CheckResult(chk, "missing" if final else "waiting", note=f"never saw {chk.start_text()}"))
             continue
         t1 = t0 + chk.window
         complete = data_end >= t1 + (0.0 if final else grace)
@@ -241,9 +289,11 @@ def analyze(
         else:
             status = "fail" if any(mt.status == "fail" for mt in metrics) else "running"
         note = "" if complete else ("recording stopped before the window ended" if final else "")
-        results.append(CheckResult(chk, status, t0, t1, metrics, note))
+        if how == pit_steps.TIMED_OUT:
+            status, note = "fail", "the step timed out on the robot (it never finished)"
+        results.append(CheckResult(chk, status, t0, t1, metrics, note, step_end, how))
         if cfg.in_order:
-            after = t0
+            after = first
     return results
 
 

@@ -5,11 +5,14 @@
 # run..." after a few runs on a healthy robot.
 #
 # How it works
-#   1. Plug in the tether, open HOTWire > Pit Test, press "Start recording".
+#   1. Plug in the tether, open HOTWire > Pit Test, press "Record manually" (or tick Auto with hold-to-run robot code).
 #   2. Driver Station: Utility mode, pick "Pit Test", enable. Driver d-pad right runs the next
 #      step (A = run it again, B = stop). The banner at the top of the Pit Test tab shows the
 #      robot's step. Wait for each step to finish before the next one.
 #   3. Press "Stop & analyze". Each check below gets pass / warn / fail.
+#   Hold-to-run robot code (publishes HOT/Pit/State): no d-pad. Enable and hold both triggers;
+#   the steps run on their own, and HOTWire starts and stops recording by itself
+#   ("Auto: record when the robot starts its pit test", on by default). Letting go pauses; holding again restarts that step.
 #
 # Each check starts when the robot's step name (HOT/Pit/Step, e.g. "2/6 Intake deploy and roll
 # in (running)") starts with its start_step, so checks can't get matched to the wrong step.
