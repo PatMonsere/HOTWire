@@ -72,6 +72,12 @@ TOPICS["/HOTVision/heartbeat/throttled"] = "boolean"
 TOPICS["/HOTVision/events/last_event"] = "string"
 TOPICS["/HOTVision/events/event_count"] = "double"
 TOPICS["/HOTVision/events/usb_disconnects"] = "double"
+# Motor faults, like 2027_Biocore_Base's DeviceFaults (always published; --motor-fault adds one)
+FAKE_MOTORS = ("Intake/Pivot", "Intake/Roller", "Shooter/Flywheel", "Shooter/Flywheel2")
+for m in FAKE_MOTORS:
+    TOPICS[f"/HOT/Motors/{m}/Faults"] = "string[]"
+    TOPICS[f"/HOT/Motors/{m}/StickyFaults"] = "string[]"
+    TOPICS[f"/HOT/Motors/{m}/Connected"] = "boolean"
 # Topic properties, like a WPILib unit topic publishes ("unit" = the unit's name)
 PROPERTIES = {"/HOT/Robot/BatteryVoltage": {"unit": "volt"}}
 TYPE_IDS = {"boolean": 0, "double": 1, "int": 2, "float": 3, "string": 4, "string[]": 20, "struct:ControlWord": 5,
@@ -378,11 +384,11 @@ class Client(threading.Thread):
 
 # ---------------------------------------------------------------- fake HOTVision web API
 # Camera settings that a fake "camera" responds to: tags and picture brightness peak at the
-# values the real BACK_RIGHT camera was tuned to in the shop (exposure 60, gamma 170,
+# values the real BACK_RIGHT camera was tuned to in the shop (exposure 60, gain 40, gamma 170,
 # contrast 32, brightness 0). Used by the camera tuning test and for trying the Cameras tab.
 FAKE_CAMS = ("LEFT", "FRONT", "BACK_LEFT", "BACK_RIGHT")
-FAKE_BEST = {"exposure_time_absolute": 60.0, "gamma": 170.0, "contrast": 32.0, "brightness": 0.0}
-FAKE_RANGES = {"exposure_time_absolute": (1, 5000), "gamma": (64, 300), "contrast": (0, 95), "brightness": (-64, 64)}
+FAKE_BEST = {"exposure_time_absolute": 60.0, "gain": 40.0, "gamma": 170.0, "contrast": 32.0, "brightness": 0.0}
+FAKE_RANGES = {"exposure_time_absolute": (1, 5000), "gain": (16, 128), "gamma": (64, 300), "contrast": (0, 95), "brightness": (-64, 64)}
 
 
 def fake_framerate(cam: str) -> float:
@@ -397,9 +403,15 @@ def fake_start_settings() -> dict:
 
 def fake_tags(s: dict) -> float:
     """Detected tags (0..4) for these settings."""
-    d = (((s["exposure_time_absolute"] - 60) / 40) ** 2 + ((s["gamma"] - 170) / 90) ** 2
+    d = (((s["exposure_time_absolute"] - 60) / 40) ** 2 + ((s.get("gain", 40.0) - 40) / 40) ** 2
+         + ((s["gamma"] - 170) / 90) ** 2
          + ((s["contrast"] - 32) / 30) ** 2 + (s["brightness"] / 45) ** 2)
     return max(0.0, 4.0 - 1.5 * d)
+
+
+def fake_level(s: dict) -> float:
+    """Picture brightness (0..255 before clipping): exposure times gain, plus brightness."""
+    return 30 + 1.4 * s["exposure_time_absolute"] * s.get("gain", 40.0) / 40.0 + s["brightness"]
 
 
 def fake_capture_fps(cam: str, s: dict) -> float:
@@ -462,7 +474,7 @@ def start_fake_hotvision(port: int, cam_settings: dict) -> None:
                 try:
                     while True:
                         s = cam_settings[cam]
-                        level = int(max(0, min(255, 30 + 1.4 * s["exposure_time_absolute"] + s["brightness"])))
+                        level = int(max(0, min(255, fake_level(s))))
                         con = int(max(0, min(120, 8 + 1.5 * s["contrast"])))
                         key = (level // 4 * 4, con // 4 * 4)
                         if key not in jpeg_cache:
@@ -495,6 +507,25 @@ def start_fake_hotvision(port: int, cam_settings: dict) -> None:
     print(f"fake HOTVision web API on 127.0.0.1:{port}")
 
 
+def motor_values(faults: list[str], sticky: list[str]) -> dict:
+    """HOT/Motors/<name>/{Faults, StickyFaults, Connected} for FAKE_MOTORS, with the faults given
+    as MOTOR=FAULT ("disconnected" = not on CAN)."""
+    vals = {}
+    for m in FAKE_MOTORS:
+        vals[f"/HOT/Motors/{m}/Faults"] = []
+        vals[f"/HOT/Motors/{m}/StickyFaults"] = []
+        vals[f"/HOT/Motors/{m}/Connected"] = True
+    for spec, key in [(f, "Faults") for f in faults] + [(f, "StickyFaults") for f in sticky]:
+        m, _, fault = spec.partition("=")
+        if m not in FAKE_MOTORS:
+            raise SystemExit(f"unknown motor {m!r}; the fake robot has {', '.join(FAKE_MOTORS)}")
+        if fault == "disconnected":
+            vals[f"/HOT/Motors/{m}/Connected"] = False
+        else:
+            vals[f"/HOT/Motors/{m}/{key}"] = vals[f"/HOT/Motors/{m}/{key}"] + [fault]
+    return vals
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=5810)
@@ -506,6 +537,10 @@ def main():
     ap.add_argument("--pit-status", action="store_true", help="hold-to-run pit test: also publish HOT/Pit/State, Steps, Held, ...")
     ap.add_argument("--pit-pause", action="store_true", help="--pit-status: the operator lets go during step 2")
     ap.add_argument("--pit-start", type=float, default=0.0, help="start this many seconds into the 36 s pit cycle")
+    ap.add_argument("--motor-fault", action="append", default=[], metavar="MOTOR=FAULT",
+                    help="an active motor fault, e.g. Shooter/Flywheel2=RotorFault1 (FAULT 'disconnected' = not on CAN)")
+    ap.add_argument("--motor-sticky", action="append", default=[], metavar="MOTOR=FAULT",
+                    help="a sticky motor fault, e.g. Intake/Pivot=Undervoltage")
     args = ap.parse_args()
     if args.system:
         return system_main(args)
@@ -539,6 +574,7 @@ def main():
     if args.web_port:
         start_fake_hotvision(args.web_port, cam_settings)
     t_start = time.monotonic() - args.pit_start
+    motor_vals = motor_values(args.motor_fault, args.motor_sticky)
     last_ctrl = 0.0
     last_seq, n_events = -1, 0
     while True:
@@ -572,6 +608,7 @@ def main():
                 vals["/HOTVision/events/usb_disconnects"] = 0.0
         if t - last_ctrl > 0.5:  # control word / FMS info twice a second
             last_ctrl = t
+            vals.update(motor_vals)
             vals.update({k: v for k, v in state["values"].items() if k.startswith("/DriverStation")})
         state["values"].update(vals)
         for c in list(state["clients"]):

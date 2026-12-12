@@ -8,6 +8,7 @@ from PySide6.QtCore import QObject, Signal
 
 from hotwire.logsync import Index
 from hotwire.nt4 import make_client
+from hotwire.pitcheck import motors as motor_checks
 from hotwire.robotstate import Gate, RobotState, RobotStateReader, gate
 from hotwire.settings import Settings, data_dir
 from hotwire.systemserver import SystemReader, SystemStatus
@@ -34,6 +35,9 @@ class AppContext(QObject):
         self._last_connect_time = 0.0
         self._batt_uid = None
         self.subscribe_battery()
+        # motor faults for the header badge (robot code publishes HOT/Motors/<name>/Faults)
+        self._motors_uid = None
+        self.subscribe_motors()
         self.start_nt()
         self.log(f"NetworkTables client: {self.nt_backend_desc}")
 
@@ -63,6 +67,16 @@ class AppContext(QObject):
             self._batt_uid = None
         if self.settings.battery_topic.strip():
             self._batt_uid = self.nt.subscribe([self.settings.battery_topic], periodic=0.5)
+
+    def subscribe_motors(self) -> None:
+        if self._motors_uid is None:
+            self._motors_uid = self.nt.subscribe([motor_checks.ROOT + "/"], prefix=True, periodic=0.5)
+
+    def motor_faults(self) -> tuple[int, list[str]]:
+        """(motors published, problems), for the header. (0, []) on the field or without data."""
+        if self._motors_uid is None or not self.nt.connected:
+            return 0, []
+        return motor_checks.live_status([t.name for t in self.nt.topics()], self.nt.get)
 
     def battery_voltage(self) -> float | None:
         if self.system_status.battery is not None:  # the SystemCore's own reading: no robot code needed
@@ -110,6 +124,11 @@ class AppContext(QObject):
             self._batt_uid = None
         elif not self.state.fms_attached and self._batt_uid is None:
             self.subscribe_battery()
+        if self.state.fms_attached and self._motors_uid is not None:
+            self.nt.unsubscribe(self._motors_uid)
+            self._motors_uid = None
+        elif not self.state.fms_attached and self._motors_uid is None:
+            self.subscribe_motors()
         if self.nt.connected and self.nt.connect_time != self._last_connect_time:
             self._last_connect_time = self.nt.connect_time
             self.log(f"Robot NetworkTables connected ({self.nt.connected_host})")

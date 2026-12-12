@@ -19,6 +19,7 @@ ROOT = Path(__file__).parents[1]
 CHECKS = """# test checks for the fake robot's hold-to-run pit test
 step_signal: HOT/Pit/Step
 cameras: false
+motors: false
 signals:
   ext_pos: HOT/Intake/Extend/IntakeExtendPosition
   ext_amps: HOT/Intake/Extend/IntakeExtendSupply Current

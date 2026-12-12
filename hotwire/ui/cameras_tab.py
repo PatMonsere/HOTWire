@@ -2,7 +2,7 @@
 
 Left: one tile per camera, sized so all of them fill the tab's height (2 columns
 for up to 4 cameras, 3 for 5-6). Right: the selected camera's settings
-(exposure, gamma, contrast, brightness), Tune / Keep / Undo, and a before/now
+(exposure, gain, gamma, contrast, brightness), Tune / Keep / Undo, and a before/now
 comparison.
 
 Streams only run while: the tab is visible, the window isn't minimized,
@@ -363,8 +363,8 @@ class CamerasTab(QWidget):
         t = QGroupBox("Tuning")
         tv = QVBoxLayout(t)
         hint = QLabel(
-            "Park the robot so each camera sees 2+ tags, robot disabled. Tries exposure, gamma, "
-            "contrast and brightness (about 20 s, all cameras at once) and keeps the best."
+            "Park the robot so each camera sees 2+ tags, robot disabled. Tries exposure, gain, gamma, "
+            "contrast and brightness (about 25 s, all cameras at once) and keeps the best."
         )
         hint.setWordWrap(True)
         hint.setStyleSheet("color:#666;")
@@ -1127,7 +1127,7 @@ class CamerasTab(QWidget):
         if not cams:
             QMessageBox.warning(self, "Restore", "None of the cameras in that file are in HOTVision now.")
             return
-        keys = ct.TUNE_KEYS + ["gain"]
+        keys = list(ct.TUNE_KEYS)
         dlg = QDialog(self)
         dlg.setWindowTitle(f"Restore {path.name}")
         lay = QVBoxLayout(dlg)

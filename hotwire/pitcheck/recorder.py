@@ -43,6 +43,8 @@ class Recorder:
     def _append(self, topic: str, ts_us: int, value) -> None:
         if isinstance(value, bool):
             value = 1.0 if value else 0.0
+        elif isinstance(value, (list, tuple)) and all(isinstance(v, str) for v in value):
+            value = ", ".join(value)  # string[] (motor fault names): stored as text, "" = empty
         if isinstance(value, (int, float)):
             value = float(value)
         elif not isinstance(value, str):  # strings are kept (the robot's pit step name)

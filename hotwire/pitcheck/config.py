@@ -45,6 +45,13 @@ recording, see hotwire/pitcheck/cameras.py):
       max_frame_age_s: 1.0
       stream: true          # also watch each camera's stream for a few seconds
     # cameras: false        # no camera checks
+
+Motor fault checks (optional section; without it every motor the robot publishes under
+HOT/Motors/<name>/Faults is checked while recording, see hotwire/pitcheck/motors.py):
+
+    motors:
+      expect: [Intake/Pivot, Shooter/Flywheel]   # a missing motor fails
+    # motors: false         # no motor fault checks
 """
 
 from __future__ import annotations
@@ -57,6 +64,7 @@ from ruamel.yaml import YAML
 
 from hotwire.nt4 import norm
 from hotwire.pitcheck import cameras as cam_checks
+from hotwire.pitcheck import motors as motor_checks
 from hotwire.pitcheck import steps as pit_steps
 
 EXPECT_KEYS = {
@@ -118,6 +126,7 @@ class PitConfig:
     path: Path | None = None
     step_topic: str = DEFAULT_STEP_TOPIC  # string topic with the robot's pit step name
     cameras: cam_checks.CameraCheckCfg = field(default_factory=cam_checks.CameraCheckCfg)
+    motors: motor_checks.MotorCheckCfg = field(default_factory=motor_checks.MotorCheckCfg)
 
     def topic(self, alias: str) -> str:
         return self.signals.get(alias, norm(alias))
@@ -265,6 +274,7 @@ def load_text(text: str, path: Path | None = None) -> PitConfig:
         path=path,
         step_topic=_step_topic(doc.get("step_signal"), signals),
         cameras=cam_checks.parse(doc.get("cameras"), errors),
+        motors=motor_checks.parse(doc.get("motors"), errors),
     )
 
 

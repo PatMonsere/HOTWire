@@ -8,7 +8,7 @@ from pathlib import Path
 from hotwire import camtune as ct
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from fake_robot import FAKE_BEST, FAKE_RANGES, fake_capture_fps, fake_tags  # noqa: E402
+from fake_robot import FAKE_BEST, FAKE_RANGES, fake_capture_fps, fake_level, fake_tags  # noqa: E402
 
 V4L2 = """
 User Controls
@@ -41,8 +41,8 @@ def test_exposure_cap_from_framerate():
 
 
 def picture(s: dict) -> tuple[float, float, float, float]:
-    """Same model as the fake HOTVision stream: brightness from exposure + brightness, contrast from contrast."""
-    level = max(0, min(255, 30 + 1.4 * s["exposure_time_absolute"] + s["brightness"]))
+    """Same model as the fake HOTVision stream: brightness from exposure x gain + brightness, contrast from contrast."""
+    level = max(0, min(255, fake_level(s)))
     con = max(0, min(120, 8 + 1.5 * s["contrast"]))
     blown = 0.5 if level + con >= 250 else 0.0
     crushed = 0.5 if level - con <= 5 else 0.0
@@ -64,6 +64,32 @@ def simulate(cam="BACK_RIGHT", start=None):
         m = c.result()
         run.report(ct.score(m, 120), m)
     return run, trials
+
+
+def test_gain_is_tuned_when_the_camera_has_it():
+    # the Thriftiest's gain works since its 2026-12 firmware (16-128); start with too much gain
+    start = {"exposure_time_absolute": 60.0, "gain": 90.0, "gamma": 170.0, "contrast": 32.0, "brightness": 0.0}
+    run, trials = simulate(start=start)
+    assert "gain" in run.ranges and run.ranges["gain"][:2] == (16, 128)
+    assert "gain" not in run.no_effect
+    assert run.best["gain"] < 75, run.best  # moved toward 40 (one step of the search is +-20 % of the range)
+    assert run.after_measure.tags > run.before_measure.tags + 0.5
+    assert trials <= 24  # one more setting: about 4 more steps
+
+
+def test_gain_that_changes_nothing_is_left_alone():
+    start = {"exposure_time_absolute": 60.0, "gain": 40.0, "gamma": 120.0, "contrast": 10.0, "brightness": 20.0}
+    run = ct.TuneRun(start, {k: (lo, hi, 1.0) for k, (lo, hi) in FAKE_RANGES.items()}, framerate=120)
+    while (t := run.next_trial()) is not None:
+        t = {**t, "gain": 40.0}  # the camera ignores gain
+        c = ct.Collector()
+        for _ in range(8):
+            c.add_tags(fake_tags(t))
+            c.add_fps(fake_capture_fps("BACK_RIGHT", t))
+        c.add_image(*picture(t))
+        m = c.result()
+        run.report(ct.score(m, 120), m)
+    assert "gain" in run.no_effect and run.best["gain"] == 40.0
 
 
 def test_search_finds_the_shop_settings():
@@ -204,4 +230,4 @@ def test_parse_cameras():
         {"FRONT": {"index": "/dev/x", "framerate": 60, "settings": {"gamma": 170.0, "gain": 49.0, "contrast": 32}}}
     )
     assert info["FRONT"].framerate == 60.0 and info["FRONT"].index == "/dev/x"
-    assert info["FRONT"].settings == {"gamma": 170.0, "contrast": 32.0}  # only tuned keys
+    assert info["FRONT"].settings == {"gamma": 170.0, "gain": 49.0, "contrast": 32.0}  # only tuned keys

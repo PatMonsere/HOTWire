@@ -57,6 +57,8 @@ class MainWindow(QMainWindow):
         self.battery = QLabel("Battery: n/a")
         self.battery.setToolTip("Robot battery voltage (from the NT topic set in Settings)")
         head.addWidget(self.battery)
+        self.motors = QLabel("")
+        head.addWidget(self.motors)
         self.syscore = QLabel("")
         self.syscore.setToolTip("From the SystemCore's own NetworkTables server (port 6810): works without robot code")
         head.addWidget(self.syscore)
@@ -157,6 +159,7 @@ class MainWindow(QMainWindow):
             bc = "fail" if v < s.battery_low_v else "warn" if v < s.battery_warn_v else "pass"
             self.battery.setText(f"🔋 {v:.2f} V")
             self.battery.setStyleSheet(badge_style(STATUS_COLORS[bc]))
+        self._show_motor_faults()
         ss = self.ctx.system_status
         text_sc = ss.summary() if not st.fms_attached else ""
         self.syscore.setText(f"SystemCore: {text_sc}" if text_sc else "")
@@ -171,6 +174,24 @@ class MainWindow(QMainWindow):
         nt = f"NT ({self.ctx.nt.backend}): {host}" if host else f"NT ({self.ctx.nt.backend})"
         self.match.setText(("  ".join(bits) + "   " if bits else "") + nt)
         self.tray.setToolTip(f"HOTWire: {text}")
+
+    def _show_motor_faults(self) -> None:
+        """Header badge: motor faults the robot publishes (HOT/Motors/<name>/Faults). Hidden
+        without them (older robot code, NT down, on the field)."""
+        n, problems = self.ctx.motor_faults()
+        if not n:
+            self.motors.setText("")
+            self.motors.setStyleSheet("")
+            self.motors.setToolTip("")
+            return
+        if problems:
+            self.motors.setText(f"⚙ {len(problems)} motor fault{'s' if len(problems) > 1 else ''}")
+            self.motors.setStyleSheet(badge_style(STATUS_COLORS["fail"]))
+            self.motors.setToolTip("Active motor faults (from the robot, HOT/Motors/...):\n" + "\n".join(problems))
+        else:
+            self.motors.setText(f"⚙ Motors OK ({n})")
+            self.motors.setStyleSheet(badge_style(STATUS_COLORS["pass"]))
+            self.motors.setToolTip(f"{n} motors, no active faults (from the robot, HOT/Motors/...)")
 
     def show_tab(self, tab: QWidget) -> None:
         self.tabs.setCurrentWidget(self._tab_pages[tab])

@@ -5,14 +5,15 @@
 # run..." after a few runs on a healthy robot.
 #
 # How it works
-#   1. Plug in the tether, open HOTWire > Pit Test, press "Record manually" (or tick Auto with hold-to-run robot code).
-#   2. Driver Station: Utility mode, pick "Pit Test", enable. Driver d-pad right runs the next
-#      step (A = run it again, B = stop). The banner at the top of the Pit Test tab shows the
-#      robot's step. Wait for each step to finish before the next one.
-#   3. Press "Stop & analyze". Each check below gets pass / warn / fail.
-#   Hold-to-run robot code (publishes HOT/Pit/State): no d-pad. Enable and hold both triggers;
-#   the steps run on their own, and HOTWire starts and stops recording by itself
-#   ("Auto: record when the robot starts its pit test", on by default). Letting go pauses; holding again restarts that step.
+#   1. Plug in the tether (the radio is too slow for the camera streams), open HOTWire > Pit Test.
+#      Leave "Auto: record when the robot starts its pit test" ticked (on by default).
+#   2. Driver Station: Utility mode, pick "Pit Test", enable. Hold BOTH driver triggers: the steps
+#      run on their own, and HOTWire starts recording at step 1 and stops after the last one.
+#      Letting go pauses (motors stop); holding again restarts that step, and HOTWire grades its
+#      last full attempt. A step that doesn't reach its goal in time ends as "timed out" (fail).
+#   3. Each check below gets pass / warn / fail; the report is saved in PitTests/<time>/.
+#   Older robot code (d-pad, no HOT/Pit/State): press "Record manually", step with the d-pad,
+#   then "Stop & analyze".
 #
 # Each check starts when the robot's step name (HOT/Pit/Step, e.g. "2/6 Intake deploy and roll
 # in (running)") starts with its start_step, so checks can't get matched to the wrong step.
@@ -40,6 +41,14 @@ cameras:
   max_frame_age_s: 1.0   # frames stopped longer than this = fail
   stream: true           # watch each camera's stream for a few seconds
 # cameras: false         # turns the camera checks off
+
+# Motor faults: while recording, HOTWire also reads every motor's faults that the robot publishes
+# (HOT/Motors/<name>/Faults, StickyFaults, Connected; all motors are found by themselves). An active
+# fault or a motor that drops off CAN fails, a sticky fault warns. This catches a faulted motor
+# that just sits there while its partner does the work (the mechanism checks would still pass).
+motors:
+  # expect: [Intake/Pivot, Intake/Roller, Shooter/Flywheel, Shooter/Flywheel2]  # a missing motor fails
+# motors: false          # turns the motor fault checks off
 
 signals:
   pivot_target:  HOT/Pit/Intake/PivotTarget

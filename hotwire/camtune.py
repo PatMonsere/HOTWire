@@ -1,4 +1,4 @@
-"""Camera image tuning (UI-free): find good exposure / gamma / contrast / brightness.
+"""Camera image tuning (UI-free): find good exposure / gain / gamma / contrast / brightness.
 
 Everything runs from the laptop through HOTVision's existing API, the same way
 the BACK_RIGHT camera was tuned by hand in the shop (2026-11-24):
@@ -29,10 +29,15 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 # Settings tuned, in this order (each changes the picture less than the one before).
-# Gain is not tuned (fixed on the cameras we use).
-TUNE_KEYS = ["exposure_time_absolute", "gamma", "contrast", "brightness"]
+# Exposure first (short = less motion blur; 83 can't pulse under mains lights), then gain makes up
+# the brightness. Gain works on the Arducams (0-100) and, since its 2026-12 firmware, on the
+# Thriftiest (16-128; checked on the robot 2026-12-09: gain 16 / 40 / 80 / 128 gave picture
+# brightness 82 / 163 / 214 / 237 at exposure 83). A camera whose gain changes nothing is skipped
+# (no_effect).
+TUNE_KEYS = ["exposure_time_absolute", "gain", "gamma", "contrast", "brightness"]
 LABELS = {
     "exposure_time_absolute": "Exposure",
+    "gain": "Gain",
     "gamma": "Gamma",
     "contrast": "Contrast",
     "brightness": "Brightness",
@@ -280,7 +285,7 @@ def _snap(v: float, rng: Range) -> float:
 class TuneRun:
     """Step-by-step search for one camera.
 
-    Loop: t = next_trial(); if t is None: done. Otherwise apply t (all four settings),
+    Loop: t = next_trial(); if t is None: done. Otherwise apply t (all tuned settings),
     wait SETTLE_S, measure MEASURE_S, then report(score, measure).
     The first trial is the camera's current settings (the "before" measurement);
     the last one re-applies the best settings (the "after" measurement).
