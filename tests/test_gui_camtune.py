@@ -185,3 +185,120 @@ def test_camera_tuning_end_to_end(tmp_path, monkeypatch):
         assert not errors, errors
     finally:
         p.kill()
+
+
+SPOT_NT_PORT, SPOT_WEB_PORT = 15852, 15853
+
+
+def test_tune_across_spots_end_to_end(tmp_path, monkeypatch):
+    """Measure 2 spots (one interrupted and measured again), choose, report + field profile, Keep."""
+    monkeypatch.setenv("HOTWIRE_HOME", tempfile.mkdtemp(prefix="hotwire_camspots_"))
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    from hotwire import camtune as ct
+    from hotwire.app import MainWindow
+    from hotwire.settings import HostEntry, Settings
+    from hotwire.streams import http_get_json
+    from hotwire.ui.context import AppContext
+
+    monkeypatch.setattr(ct, "SETTLE_S", 0.1)
+    monkeypatch.setattr(ct, "MEASURE_S", 0.45)
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: (asked.append(a[2]), QMessageBox.StandardButton.Yes)[1])
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: asked.append(("warning", a[2])))
+    errors = []
+    sys.excepthook = lambda *a: errors.append(a)
+    p = subprocess.Popen(
+        [sys.executable, str(ROOT / "tools" / "fake_robot.py"), "--port", str(SPOT_NT_PORT), "--web-port", str(SPOT_WEB_PORT)]
+    )
+    try:
+        time.sleep(1.0)
+        app = QApplication.instance() or QApplication([])
+        s = Settings()
+        s.save_folder = str(tmp_path / "save")
+        s.nt_port = SPOT_NT_PORT
+        s.device("SystemCore").hosts = [HostEntry("127.0.0.1")]
+        s.device("SystemCore").auto = False
+        jet = s.device("Jetson")
+        jet.hosts = [HostEntry("127.0.0.1")]
+        jet.web_port = SPOT_WEB_PORT
+        s.save()
+        ctx = AppContext(s)
+        w = MainWindow(ctx)
+        w.show()
+        cams = w.cams_tab
+
+        def spin(sec, until=None):
+            t = time.time()
+            while time.time() - t < sec:
+                app.processEvents()
+                if until is not None and until():
+                    return True
+                time.sleep(0.02)
+            return until() if until else True
+
+        def cam_settings(cam):
+            return ct.tuned_settings(http_get_json(jet, s, "/api/cameras")[cam]["settings"])
+
+        start = {c: cam_settings(c) for c in ("LEFT", "FRONT")}
+        assert spin(5, lambda: ctx.state.known), ctx.state
+        w.show_tab(cams)
+        assert spin(5, lambda: len(cams.tiles) == 4), list(cams.tiles)
+        # two cameras keep the test short (the others aren't in the tab's camera list then)
+        for c in ("BACK_LEFT", "BACK_RIGHT"):
+            cams.tiles.pop(c).stop()
+        cams.spot_count.setValue(2)
+
+        # ---- spot 1
+        cams.measure_spot()
+        assert spin(5, lambda: bool(cams.runs)), cams.spot_status.text()
+        sess = cams.spot_session
+        assert sess is not None and set(sess.cams) == {"LEFT", "FRONT"}
+        assert set(cams.pending.cameras("Jetson")) == {"LEFT", "FRONT"}  # "before" saved first
+        assert spin(60, lambda: not cams.runs), cams.spot_status.text()
+        assert not errors, errors
+        assert 1 in sess.spots
+        assert not cams.pending.cameras("Jetson")  # back on their own settings between spots
+        assert {c: cam_settings(c) for c in start} == start
+        seen = [t.measure for t in sess.spots[1].trials["LEFT"] if t and t.measure.tags > 1]
+        assert seen, "no try saw tags"
+        m0 = seen[0]
+        assert m0.pos_jitter is not None and m0.margin is not None and m0.reproj is not None, m0
+        assert abs(m0.pose[0] - 4.2) < 0.1, m0.pose  # fake robot stands at x 4.2 m
+        assert cams.spot_report is not None and cams.spot_report.exists()
+        assert "Measure spot 2 of 2" == cams.b_spot.text()
+
+        # ---- spot 2, interrupted: the old settings go back, spot 1 is kept
+        cams.measure_spot()
+        assert spin(5, lambda: bool(cams.runs))
+        assert spin(10, lambda: cams.runs and next(iter(cams.runs.values())).tune.done_trials >= 3)
+        cams.abort_tuning("Stopped")
+        assert spin(5, lambda: not cams.pending.cameras("Jetson"))
+        assert {c: cam_settings(c) for c in start} == start
+        assert list(sess.spots) == [1] and cams.spot_session is sess
+
+        # ---- spot 2 again, then choose
+        cams.measure_spot()
+        assert spin(5, lambda: bool(cams.runs))
+        assert spin(60, lambda: not cams.runs), cams.spot_status.text()
+        assert sess.complete
+        cams.choose_spots()
+        assert spin(10, lambda: cams.spot_session is None)
+        assert not errors, errors
+        changed = cams._changed_cams()
+        assert changed, "the fake cameras start far off; spots should change them"
+        for c in changed:
+            assert cam_settings(c) == cams.review[c]["after"] != start[c]
+        folder = cams.spot_report.parent
+        text = cams.spot_report.read_text(encoding="utf-8")
+        assert "Spot 2" in text and "LEFT" in text and "FRONT" in text and "(so far)" not in text
+        assert (folder / "report.csv").exists() and (folder / "field_profile.json").exists()
+        prof = list((tmp_path / "save" / "Jetson" / "camera_settings").glob("*_field.json"))
+        assert prof, "no field profile"
+        assert list((tmp_path / "save" / "Jetson" / "camera_settings").glob("*_before-spots.json"))
+        cams.keep(changed)
+        assert not cams.pending.cameras("Jetson")
+        w.close()
+        assert not errors, errors
+    finally:
+        p.kill()

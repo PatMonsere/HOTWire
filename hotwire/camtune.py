@@ -7,7 +7,8 @@ the BACK_RIGHT camera was tuned by hand in the shop (2026-11-24):
     POST /api/cameras/<name>/settings     change settings live (HOTVision also saves them)
 
 Each try is scored from the robot's NetworkTables (apriltag num_tags, capture_fps,
-ambiguity) plus the picture itself (brightness, blown highlights, crushed shadows,
+ambiguity, how steady robot_pose2d is, and decision_margin / reproj_error_px when
+HOTVision publishes them) plus the picture itself (brightness, blown highlights, crushed shadows,
 contrast) from HOTWire's MJPEG reader. Tags come first; the picture measures are
 limits (a washed-out or very dark picture loses even if it decodes tags) and
 tie-breakers.
@@ -23,6 +24,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import struct
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -107,6 +109,13 @@ class Measure:
     crushed: float | None = None  # fraction nearly black
     contrast: float | None = None  # 95th - 5th percentile, 0..255
     pulse: float | None = None  # frame-to-frame brightness swing (std / mean): light flicker
+    # pose steadiness (robot standing still): std of the camera's robot_pose2d over the window
+    pos_jitter: float | None = None  # m (x and y together)
+    head_jitter: float | None = None  # degrees
+    pose: tuple[float, float, float] | None = None  # mean robot pose seen by this camera (x m, y m, heading deg)
+    margin: float | None = None  # mean AprilTag decision margin (HOTVision 0.7+, higher = clearer tags)
+    margin_min: float | None = None  # lowest decision margin in the window
+    reproj: float | None = None  # pose reprojection error, px RMS (HOTVision 0.7+, lower = better)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -126,6 +135,9 @@ class Collector:
             self.fps: list[float] = []
             self.img: list[tuple[float, float, float, float]] = []
             self.frames: list[float] = []
+            self.poses: list[tuple[float, float, float]] = []
+            self.margins: list[tuple[float, float]] = []
+            self.reprojs: list[float] = []
 
     def add_tags(self, v) -> None:
         with self._lock:
@@ -142,6 +154,19 @@ class Collector:
     def add_image(self, mean: float, blown: float, crushed: float, contrast: float) -> None:
         with self._lock:
             self.img.append((mean, blown, crushed, contrast))
+
+    def add_pose(self, x: float, y: float, rot: float) -> None:
+        """One robot_pose2d update (x, y in m, rotation in rad)."""
+        with self._lock:
+            self.poses.append((float(x), float(y), float(rot)))
+
+    def add_margin(self, mean: float, low: float | None = None) -> None:
+        with self._lock:
+            self.margins.append((float(mean), float(mean if low is None else low)))
+
+    def add_reproj(self, v) -> None:
+        with self._lock:
+            self.reprojs.append(float(v))
 
     def set_frames(self, brightness: list[float]) -> None:
         """Every frame's brightness during the window (for pulsing)."""
@@ -162,7 +187,38 @@ class Collector:
             if self.img:
                 m.mean, m.blown, m.crushed, m.contrast = (avg([s[i] for s in self.img]) for i in range(4))
             m.pulse = pulsing(self.frames)
+            m.pos_jitter, m.head_jitter, m.pose = pose_jitter(self.poses)
+            if self.margins:
+                m.margin = avg([a for a, _ in self.margins])
+                m.margin_min = min(b for _, b in self.margins)
+            m.reproj = avg(self.reprojs)
         return m
+
+
+POSE_MIN_SAMPLES = 5
+
+
+def decode_pose2d(raw) -> tuple[float, float, float] | None:
+    """WPILib struct:Pose2d (x, y, rotation in rad: 3 little-endian doubles) -> (x, y, rot)."""
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) < 24:
+        return None
+    x, y, r = struct.unpack("<3d", bytes(raw[:24]))
+    return (x, y, r) if all(math.isfinite(v) for v in (x, y, r)) else None
+
+
+def pose_jitter(poses: list[tuple[float, float, float]]):
+    """(position std m, heading std deg, mean pose (x, y, deg)) of a robot standing still, or Nones."""
+    if len(poses) < POSE_MIN_SAMPLES:
+        return None, None, None
+    n = len(poses)
+    mx = sum(p[0] for p in poses) / n
+    my = sum(p[1] for p in poses) / n
+    pos = (sum((p[0] - mx) ** 2 + (p[1] - my) ** 2 for p in poses) / n) ** 0.5
+    r0 = poses[0][2]  # headings relative to the first one, wrapped (so 179 and -179 deg are close)
+    d = [math.remainder(p[2] - r0, 2 * math.pi) for p in poses]
+    md = sum(d) / n
+    head = math.degrees((sum((v - md) ** 2 for v in d) / n) ** 0.5)
+    return pos, head, (mx, my, math.degrees(math.remainder(r0 + md, 2 * math.pi)))
 
 
 def pulsing(frames: list[float]) -> float | None:
@@ -233,6 +289,11 @@ def mean_measure(ms: list[Measure]) -> Measure:
         crushed=avg([m.crushed for m in ms]),
         contrast=avg([m.contrast for m in ms]),
         pulse=avg([m.pulse for m in ms]),
+        pos_jitter=avg([m.pos_jitter for m in ms]),
+        head_jitter=avg([m.head_jitter for m in ms]),
+        margin=avg([m.margin for m in ms]),
+        margin_min=min((m.margin_min for m in ms if m.margin_min is not None), default=None),
+        reproj=avg([m.reproj for m in ms]),
     )
 
 
@@ -258,6 +319,19 @@ def common_ranges(ranges: list[dict[str, Range]]) -> dict[str, Range]:
     return out
 
 
+# Pose quality (only between settings that decode about the same tags: each part is worth at most
+# 0.2-0.3 tags per frame). The robot stands still while tuning, so any pose movement is noise.
+JITTER_COST_MAX = 3.0  # 5 cm position std or 6 deg heading std costs the most (0.3 tags per frame)
+MARGIN_GOOD = 150.0  # decision margin worth the full bonus (HOTVision drops tags below 35)
+REPROJ_BAD_PX = 2.0  # reprojection error (px RMS) that costs the most
+
+
+def jitter_cost(m: Measure) -> float:
+    if m.pos_jitter is None:
+        return 0.0
+    return min(JITTER_COST_MAX, 60.0 * m.pos_jitter + 0.5 * (m.head_jitter or 0.0))
+
+
 def score(m: Measure, target_fps: float | None) -> float:
     """Higher is better. Tags first; losing capture fps or a bad picture costs a lot."""
     s = 10.0 * m.tags
@@ -265,6 +339,11 @@ def score(m: Measure, target_fps: float | None) -> float:
         s -= 40.0 * max(0.0, 0.9 - m.fps / target_fps)  # below 90 % of the configured fps
     if m.ambiguity is not None:
         s -= 2.0 * min(m.ambiguity, 1.0)
+    s -= jitter_cost(m)
+    if m.margin is not None:
+        s += 2.0 * min(m.margin, MARGIN_GOOD) / MARGIN_GOOD
+    if m.reproj is not None:
+        s -= 2.0 * min(m.reproj / REPROJ_BAD_PX, 1.0)
     if picture_problem(m):
         s -= 100.0  # thrown out, whatever it decodes
     if m.pulse is not None:

@@ -64,6 +64,12 @@ for cam in ("LEFT", "FRONT", "BACK_LEFT", "BACK_RIGHT"):
     TOPICS[f"/HOTVision/{cam}/capture_fps"] = "double"
     TOPICS[f"/HOTVision/{cam}/apriltag/latency"] = "double"
     TOPICS[f"/HOTVision/{cam}/apriltag/num_tags"] = "int"
+    TOPICS[f"/HOTVision/{cam}/apriltag/has_pose"] = "boolean"
+    TOPICS[f"/HOTVision/{cam}/apriltag/ambiguity"] = "double"
+    TOPICS[f"/HOTVision/{cam}/apriltag/robot_pose2d"] = "struct:Pose2d"
+    TOPICS[f"/HOTVision/{cam}/apriltag/decision_margin_mean"] = "double"  # HOTVision 0.7 (jetson-heartbeat)
+    TOPICS[f"/HOTVision/{cam}/apriltag/decision_margin_min"] = "double"
+    TOPICS[f"/HOTVision/{cam}/apriltag/reproj_error_px"] = "double"
     TOPICS[f"/HOTVision/{cam}/status/fps"] = "double"  # heartbeat camera health (not a pipeline)
 # HOTVision heartbeat and events (jetson-heartbeat branch)
 for key in ("seq", "jetson_uptime_s", "app_uptime_s", "cpu_temp_c", "gpu_temp_c", "vin_v", "vin_min_v"):
@@ -81,7 +87,8 @@ for m in FAKE_MOTORS:
 # Topic properties, like a WPILib unit topic publishes ("unit" = the unit's name)
 PROPERTIES = {"/HOT/Robot/BatteryVoltage": {"unit": "volt"}}
 TYPE_IDS = {"boolean": 0, "double": 1, "int": 2, "float": 3, "string": 4, "string[]": 20, "struct:ControlWord": 5,
-            "proto:mrc.proto.ProtobufControlData": 5}  # fmt: skip
+            "struct:Pose2d": 5, "proto:mrc.proto.ProtobufControlData": 5}  # fmt: skip
+FAKE_POSE = (4.2, 2.6, math.radians(30))  # where the fake robot stands (x m, y m, heading)
 
 # --system: the SystemCore OS's own server (port 6810), which runs without robot code
 SYSTEM_TOPICS = {
@@ -401,12 +408,35 @@ def fake_start_settings() -> dict:
                   "saturation": 1.0, "sharpness": 1.0, "gain": 49.0} for cam in FAKE_CAMS}
 
 
+def fake_off(s: dict) -> float:
+    """How far these settings are from the fake camera's best (0 = best)."""
+    return (((s["exposure_time_absolute"] - 60) / 40) ** 2 + ((s.get("gain", 40.0) - 40) / 40) ** 2
+            + ((s["gamma"] - 170) / 90) ** 2
+            + ((s["contrast"] - 32) / 30) ** 2 + (s["brightness"] / 45) ** 2)
+
+
 def fake_tags(s: dict) -> float:
     """Detected tags (0..4) for these settings."""
-    d = (((s["exposure_time_absolute"] - 60) / 40) ** 2 + ((s.get("gain", 40.0) - 40) / 40) ** 2
-         + ((s["gamma"] - 170) / 90) ** 2
-         + ((s["contrast"] - 32) / 30) ** 2 + (s["brightness"] / 45) ** 2)
-    return max(0.0, 4.0 - 1.5 * d)
+    return max(0.0, 4.0 - 1.5 * fake_off(s))
+
+
+def fake_pose_values(cam: str, s: dict, tags: int) -> dict:
+    """robot_pose2d (noisier further from the best settings), decision margin, reprojection error."""
+    d = fake_off(s)
+    base = f"/HOTVision/{cam}/apriltag/"
+    vals = {base + "has_pose": tags > 0}
+    if tags > 0:
+        noise = 0.004 + 0.02 * d
+        x, y, r = FAKE_POSE
+        vals[base + "robot_pose2d"] = struct.pack(
+            "<3d", x + random.gauss(0, noise), y + random.gauss(0, noise), r + random.gauss(0, noise / 2)
+        )
+        vals[base + "ambiguity"] = min(1.0, 0.1 + 0.1 * d)
+        margin = max(36.0, 170.0 - 45.0 * d) + random.uniform(-5, 5)
+        vals[base + "decision_margin_mean"] = round(margin, 1)
+        vals[base + "decision_margin_min"] = round(margin - 15, 1)
+        vals[base + "reproj_error_px"] = round(0.3 + 0.4 * d + random.uniform(0, 0.05), 3)
+    return vals
 
 
 def fake_level(s: dict) -> float:
@@ -590,7 +620,9 @@ def main():
                 s = cam_settings[cam]
                 tags = fake_tags(s)
                 vals[f"/HOTVision/{cam}/capture_fps"] = round(fake_capture_fps(cam, s), 1)
-                vals[f"/HOTVision/{cam}/apriltag/num_tags"] = int(tags) + (1 if random.random() < tags % 1 else 0)
+                n = int(tags) + (1 if random.random() < tags % 1 else 0)
+                vals[f"/HOTVision/{cam}/apriltag/num_tags"] = n
+                vals.update(fake_pose_values(cam, s, n))
             else:
                 vals[f"/HOTVision/{cam}/capture_fps"] = 119.5 if cam != "FRONT" else 60.0
                 vals[f"/HOTVision/{cam}/apriltag/num_tags"] = 2

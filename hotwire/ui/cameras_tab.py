@@ -24,8 +24,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QImage, QPixmap
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QImage, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -52,6 +52,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from hotwire import camspots as cs
 from hotwire import camtune as ct
 from hotwire import folders, jetson, sshconn
 from hotwire.settings import data_dir
@@ -61,6 +62,8 @@ from hotwire.ui.common import Job, STATUS_COLORS
 NT_ROOT = "/HOTVision"
 # Subtables under a camera that aren't pipelines (no stream): camera health from the heartbeat
 NOT_PIPELINES = {"status"}
+# apriltag topics taken from every NT update while measuring (HOTVision publishes the last two since 0.7)
+POSE_KEYS = ("robot_pose2d", "decision_margin_mean", "reproj_error_px")
 PENDING_FILE = "camera_tune_pending.json"
 PANEL_W = 400
 TILE_TEXT_H = 118  # title row + 3 text lines + margins under/over the picture
@@ -225,6 +228,7 @@ class CamRun:
     orig: tuple[float, dict[str, ct.Measure]] | None = None  # group: (mean score, per-camera measures)
     last_ms: dict[str, ct.Measure] = field(default_factory=dict)  # per-camera measures of the last trial
     first_ms: dict[str, ct.Measure] = field(default_factory=dict)
+    spot: bool = False  # tuning across spots: tune is a camspots.SpotIter, trials are {cam: settings}
 
     def __post_init__(self):
         for c in self.cams:
@@ -232,6 +236,8 @@ class CamRun:
 
     @property
     def name(self) -> str:
+        if self.spot:
+            return "Spots"
         return "All cameras (same settings)" if self.group else self.cams[0]
 
 
@@ -256,6 +262,8 @@ class CamerasTab(QWidget):
         self._asked_recover = False
         self._session_start = time.time()
         self._tune_dev = None
+        self.spot_session: cs.SpotSession | None = None  # tuning across spots (between spots: paused)
+        self.spot_report: Path | None = None
         ctx.tick.connect(self._nt_sync)  # drop the subscription while the FMS is attached
         ctx.tick.connect(self._recovery_check)
 
@@ -432,8 +440,62 @@ class CamerasTab(QWidget):
         ab.addWidget(self.b_undo_all)
         tv.addLayout(ab)
         v.addWidget(t, 1)
+        v.addWidget(self._build_spots_box())
         self._refresh_panel()
         return w
+
+    def _build_spots_box(self) -> QGroupBox:
+        g = QGroupBox("Tune across spots (field)")
+        gv = QVBoxLayout(g)
+        hint = QLabel(
+            "Drive the robot to a spot, robot disabled and standing still, and press Measure. Every camera tries the "
+            "same list of settings at every spot (about 25 s per spot). After the last spot, Choose settings picks, "
+            "per camera, the settings whose worst spot is best. A report shows every try at every spot."
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#666;")
+        gv.addWidget(hint)
+        r1 = QHBoxLayout()
+        r1.addWidget(QLabel("Spots:"))
+        self.spot_count = QSpinBox()
+        self.spot_count.setRange(2, 8)
+        self.spot_count.setValue(4)
+        self.spot_count.valueChanged.connect(self._spot_count_changed)
+        r1.addWidget(self.spot_count)
+        r1.addWidget(QLabel("Rank by:"))
+        self.spot_rank = QComboBox()
+        for k, label in cs.RANKS.items():
+            self.spot_rank.addItem(label, k)
+        self.spot_rank.setToolTip(
+            "Worst spot: the settings whose worst spot is least bad (ties: average). "
+            "Average: the best average over the spots."
+        )
+        self.spot_rank.currentIndexChanged.connect(lambda _i: self._spot_rank_changed())
+        r1.addWidget(self.spot_rank)
+        r1.addStretch(1)
+        gv.addLayout(r1)
+        self.spot_same = QCheckBox("Same settings on all cameras")
+        self.spot_same.setToolTip("One set of settings for every camera, scored on all of them (cameras of the same model)")
+        gv.addWidget(self.spot_same)
+        r2 = QHBoxLayout()
+        self.b_spot = QPushButton("Measure spot 1 of 4")
+        self.b_spot.clicked.connect(self.measure_spot)
+        self.b_spot_choose = QPushButton("Choose settings")
+        self.b_spot_choose.clicked.connect(self.choose_spots)
+        self.b_spot_cancel = QPushButton("Cancel")
+        self.b_spot_cancel.setToolTip("Forget the spots measured so far (the cameras are on their own settings between spots)")
+        self.b_spot_cancel.clicked.connect(self.cancel_spots)
+        for b in (self.b_spot, self.b_spot_choose, self.b_spot_cancel):
+            r2.addWidget(b)
+        gv.addLayout(r2)
+        self.spot_status = QLabel("")
+        self.spot_status.setWordWrap(True)
+        gv.addWidget(self.spot_status)
+        self.b_spot_report = QPushButton("Open report")
+        self.b_spot_report.setToolTip("Every camera at every spot: each try's settings, measures, score and shortfall")
+        self.b_spot_report.clicked.connect(self.open_spot_report)
+        gv.addWidget(self.b_spot_report)
+        return g
 
     def _changed_cams(self) -> list[str]:
         dev = self.device()
@@ -806,27 +868,33 @@ class CamerasTab(QWidget):
             if self.runs.get(c) is run:
                 self.runs.pop(c)
 
-    def start_tuning(self, cams: list[str], same: bool = False):
-        """Tune these cameras (each its own settings), or with same=True one set of settings for all of them."""
-        cams = [c for c in cams if c]
-        dev = self.device()
-        if self.runs or not cams:
-            return
-        if dev is None:
+    def _tuning_preflight(self, cams: list[str]) -> bool:
+        """Checks before tuning or measuring a spot; turns the streams on (the picture measures need them)."""
+        if self.device() is None:
             QMessageBox.warning(self, "Tuning", "No Jetson device in Settings.")
-            return
+            return False
         if not self._change_gate():
-            return
+            return False
         if not self.ctx.nt.connected:
             QMessageBox.warning(self, "Tuning", "Robot NetworkTables isn't connected (tuning scores from NT).")
-            return
+            return False
         # stay on the one camera you're looking at when that's the one being tuned
         if self.solo is not None and set(cams) - {self.solo}:
             self._set_solo(None)
         if not self.cb_streams.isChecked():
-            self.cb_streams.setChecked(True)  # the picture measures come from the streams
+            self.cb_streams.setChecked(True)
             if not self.cb_streams.isChecked():
-                return
+                return False
+        return True
+
+    def start_tuning(self, cams: list[str], same: bool = False):
+        """Tune these cameras (each its own settings), or with same=True one set of settings for all of them."""
+        cams = [c for c in cams if c]
+        dev = self.device()
+        if self.runs or not cams or self.spot_session is not None:
+            return
+        if not self._tuning_preflight(cams):
+            return
         self.tune_status.setText("Reading camera settings…")
         s = self.ctx.settings
         self._tune_dev = dev
@@ -879,7 +947,7 @@ class CamerasTab(QWidget):
                     run = CamRun([c.name], ct.TuneRun(c.settings, ranges.get(c.name, {}), c.framerate), {c.name: c.framerate})
                     run.applied = {c.name: dict(run.tune.before)}
                     self.runs[c.name] = run
-            self._fast_uid = self.ctx.nt.subscribe([f"{NT_ROOT}/{c}/" for c in self.runs], prefix=True, periodic=0.05)
+            self._fast_subscribe(sorted(self.runs))
             what = "with the same settings" if same and len(found) > 1 else ""
             self.ctx.log(f"Cameras: tuning {', '.join(sorted(self.runs))} {what}".rstrip())
             self.tune_timer.start()
@@ -908,14 +976,15 @@ class CamerasTab(QWidget):
                 if trial is None:
                     self._finish(run)
                     continue
-                targets = [c for c in run.cams if run.applied.get(c) != trial]
+                per = trial if run.spot else {c: trial for c in run.cams}
+                targets = [c for c in per if run.applied.get(c) != per[c]]
                 if not targets:
                     run.state, run.t0 = "settle", now
                     continue
                 run.state, run.posts_left = "applying", len(targets)
                 for cam in targets:
 
-                    def ok(_res, run=run, cam=cam, trial=trial):
+                    def ok(_res, run=run, cam=cam, trial=per[cam]):
                         if self.runs.get(cam) is not run:
                             return
                         run.applied[cam] = trial
@@ -927,7 +996,7 @@ class CamerasTab(QWidget):
                         if any(self.runs.get(c) is run for c in run.cams):
                             self._run_failed(run, err)
 
-                    Job(lambda job, cam=cam, trial=trial: http_post_json(dev, s, _settings_url(cam), trial)).start(ok, bad)
+                    Job(lambda job, cam=cam, trial=per[cam]: http_post_json(dev, s, _settings_url(cam), trial)).start(ok, bad)
             elif run.state == "settle" and now - run.t0 >= ct.SETTLE_S:
                 for cam in run.cams:
                     run.colls[cam].reset()
@@ -946,6 +1015,13 @@ class CamerasTab(QWidget):
                     scores = [ct.score(ms[c], run.framerates.get(c)) for c in run.cams]
                     sc = sum(scores) / len(scores)
                     run.state = "next"
+                    if run.spot:
+                        first = run.tune.done_trials == 0
+                        run.tune.report(ms, dict(zip(run.cams, scores)))
+                        run.last_ms = ms
+                        if first:
+                            self._grab_before_images(run.cams)
+                        continue
                     if run.phase == "orig":
                         run.orig = (sc, ms)
                         self._grab_before_images(run.cams)
@@ -986,6 +1062,9 @@ class CamerasTab(QWidget):
                 tile.before_image = tile.last_image.copy()
 
     def _finish(self, run: CamRun):
+        if run.spot:
+            self._spot_done(run)
+            return
         self._drop_run(run)
         tune = run.tune
         if tune.no_effect:
@@ -1062,10 +1141,46 @@ class CamerasTab(QWidget):
 
     def _tuning_stopped(self):
         self.tune_timer.stop()
+        self._fast_unsubscribe()
+        self._refresh_status()
+
+    def _fast_subscribe(self, cams: list[str]):
+        """While tuning: the tuned cameras' topics every 50 ms, and every pose / margin / reprojection update."""
+        self._fast_unsubscribe()
+        self._fast_uid = self.ctx.nt.subscribe([f"{NT_ROOT}/{c}/" for c in cams], prefix=True, periodic=0.05)
+        self.ctx.nt.add_listener(self._on_nt_value)
+
+    def _fast_unsubscribe(self):
+        self.ctx.nt.remove_listener(self._on_nt_value)
         if self._fast_uid is not None:
             self.ctx.nt.unsubscribe(self._fast_uid)
             self._fast_uid = None
-        self._refresh_status()
+
+    def _on_nt_value(self, name: str, _ts: int, v):
+        """NT thread: a pose / decision margin / reprojection update for a camera being measured."""
+        parts = name.split("/")  # "", HOTVision, cam, apriltag, key
+        if len(parts) != 5 or parts[3] != "apriltag" or parts[4] not in POSE_KEYS:
+            return
+        cam, key = parts[2], parts[4]
+        run = self.runs.get(cam)
+        if run is None or run.state != "measure":
+            return
+        coll = run.colls.get(cam)
+        if coll is None:
+            return
+        nt, base = self.ctx.nt, f"{NT_ROOT}/{cam}/apriltag"
+        if key == "robot_pose2d":
+            pose = ct.decode_pose2d(v)
+            if pose is not None and nt.get(f"{base}/has_pose"):
+                coll.add_pose(*pose)
+        elif not isinstance(v, (int, float)) or isinstance(v, bool):
+            return
+        elif key == "decision_margin_mean":
+            if (nt.get(f"{base}/num_tags") or 0) > 0:
+                low = nt.get(f"{base}/decision_margin_min")
+                coll.add_margin(v, low if isinstance(low, (int, float)) else None)
+        elif nt.get(f"{base}/has_pose"):
+            coll.add_reproj(v)
 
     def _run_failed(self, run: CamRun, err: str):
         self._drop_run(run)
@@ -1073,6 +1188,231 @@ class CamerasTab(QWidget):
         self.undo(list(run.cams), quiet=True)
         if not self.runs:
             self._tuning_stopped()
+
+    # ================================================================== tuning across spots
+    def _spot_dir(self, dev, sess: cs.SpotSession) -> Path:
+        return self._backup_dir(dev) / f"{sess.stamp}_spots"
+
+    def measure_spot(self):
+        """Measure every camera at the spot the robot is at now (starts a session at the first spot)."""
+        cams = sorted(self.tiles)
+        dev = self.device()
+        if self.runs or not cams:
+            return
+        if not self._tuning_preflight(cams):
+            return
+        sess = self.spot_session
+        s = self.ctx.settings
+        self._tune_dev = dev
+        backup = sess is None and self._backup_needed(dev)
+        need_ranges = sess is None
+        self.spot_status.setText("Reading camera settings…")
+
+        def work(job):
+            raw = http_get_json(dev, s, "/api/cameras")
+            note_b = self._write_backup(dev, raw, "before-spots") if backup else ""
+            info = ct.parse_cameras(raw)
+            ranges, note = {}, ""
+            if need_ranges:
+                try:
+                    with sshconn.connect(dev, s) as conn:
+                        ranges = jetson.read_v4l2_ranges(conn, {c: info[c].index for c in cams if c in info})
+                except Exception as e:  # estimated ranges still work
+                    note = str(e).splitlines()[0][:120]
+            return info, ranges, note, note_b
+
+        def done(res):
+            info, ranges, note, note_b = res
+            if self.runs:
+                return
+            if note_b:
+                self.ctx.log(f"Cameras: all camera settings saved to {note_b} before changing anything")
+            if note:
+                self.ctx.log(f"Cameras: couldn't read the cameras' setting ranges over SSH ({note}); estimating them")
+            self.ranges.update(ranges)
+            nonlocal sess
+            if sess is None:
+                found = {c: info[c] for c in cams if c in info and info[c].settings}
+                if not found:
+                    self.spot_status.setText("No cameras to tune.")
+                    return
+                sess = cs.SpotSession(
+                    found, {c: self.ranges.get(c, {}) for c in found}, self.spot_count.value(),
+                    same=self.spot_same.isChecked(), rank=self.spot_rank.currentData() or "worst", device=dev.name,
+                )
+                self.spot_session = sess
+                n = sess.n_slots()
+                self.ctx.log(
+                    f"Cameras: tuning across {sess.n_spots} spots ({', '.join(sess.cams)}"
+                    f"{', same settings' if sess.same else ''}): {n} settings per camera per spot"
+                )
+            else:
+                # the cameras must still be on the settings they had at spot 1, or the spots don't compare
+                moved = [c for c in sess.cams if c in info and info[c].settings != sess.own[c]]
+                if moved:
+                    QMessageBox.warning(
+                        self, "Tune across spots",
+                        f"The settings of {', '.join(moved)} changed since spot 1 (someone applied or tuned them). "
+                        "Cancel and start the spots again.",
+                    )
+                    self.spot_status.setText("Camera settings changed since spot 1: Cancel and start again.")
+                    return
+            index = sess.next_spot()
+            if index > sess.n_spots:
+                return
+            for cam in sess.cams:
+                self.pending.add(dev.name, cam, sess.own[cam])  # saved BEFORE the first change
+                self.owned.add(cam)
+                if cam in self.tiles:
+                    self.tiles[cam].before_image = None
+            it = sess.spot_iter(index)
+            run = CamRun(list(sess.cams), it, dict(sess.framerates), spot=True)  # type: ignore[arg-type]
+            run.applied = {c: dict(sess.own[c]) for c in sess.cams}
+            for c in sess.cams:
+                self.runs[c] = run
+            self._fast_subscribe(list(sess.cams))
+            self.ctx.log(f"Cameras: measuring spot {index} of {sess.n_spots}")
+            self.tune_timer.start()
+            self._refresh_panel()
+
+        Job(work).start(done, lambda e: (self.spot_status.setText(""), QMessageBox.warning(self, "HOTVision", e)))
+
+    def _spot_done(self, run: CamRun):
+        """A spot is measured: the cameras are back on their own settings (nothing pending)."""
+        self._drop_run(run)
+        sess, it = self.spot_session, run.tune
+        dev = self.device() or self._tune_dev
+        for cam in run.cams:
+            if dev is not None:
+                self.pending.remove(dev.name, cam)
+            self.owned.discard(cam)
+        if not self.runs:
+            self._tuning_stopped()
+        if sess is None or dev is None:
+            self._refresh_panel()
+            return
+        try:
+            self.spot_report = sess.write_report(self._spot_dir(dev, sess))
+        except OSError as e:
+            self.ctx.log(f"Cameras: couldn't write the spots report ({e})")
+        pose = sess.spots[it.index].pose() if it.index in sess.spots else None
+        where = f" (robot at x {pose[0]:.2f} m, y {pose[1]:.2f} m, {pose[2]:.0f}°)" if pose else ""
+        self.ctx.log(f"Cameras: spot {it.index} of {sess.n_spots} measured{where}; report in {self.spot_report}")
+        if sess.complete:
+            self.ctx.notify.emit("HOTWire", "All spots measured: press Choose settings")
+        else:
+            self.ctx.notify.emit("HOTWire", f"Spot {it.index} done: drive to spot {sess.next_spot()}")
+        self._refresh_panel()
+
+    def choose_spots(self):
+        sess, dev = self.spot_session, self.device()
+        if sess is None or self.runs or dev is None or not sess.spots:
+            return
+        if not sess.complete:
+            r = QMessageBox.question(
+                self, "Choose settings",
+                f"Only {len(sess.spots)} of {sess.n_spots} spots are measured. Choose from those?",
+            )
+            if r != QMessageBox.StandardButton.Yes:
+                return
+        sess.rank = self.spot_rank.currentData() or sess.rank
+        choices = sess.choose()
+        changed = {c: ch for c, ch in choices.items() if ch.changed}
+        folder = self._spot_dir(dev, sess)
+        try:
+            self.spot_report = sess.write_report(folder, choices, final=True)
+            prof = self._backup_dir(dev) / f"{self.ctx.settings.event() or 'field_' + sess.stamp[:10]}_field.json"
+            prof.write_text(json.dumps(sess.profile(choices), indent=1), encoding="utf-8")
+            (folder / "field_profile.json").write_text(json.dumps(sess.profile(choices), indent=1), encoding="utf-8")
+        except OSError as e:
+            QMessageBox.warning(self, "Tune across spots", f"Couldn't save the report: {e}")
+            return
+        for c, ch in sorted(choices.items()):
+            what = f"try {ch.slot} ({_fmt_settings(ch.settings)})" if ch.changed else "own settings"
+            self.ctx.log(f"Cameras: {c}: {what}: {ch.reason}")
+        self.ctx.log(f"Cameras: field profile saved to {prof} (Restore from file can send it again)")
+        if not changed:
+            self.spot_session = None
+            self.spot_status.setText("No camera changed: their own settings were as good. See the report.")
+            self._refresh_panel()
+            return
+        if not self._change_gate():
+            return
+        s = self.ctx.settings
+        for cam in changed:
+            self.pending.add(dev.name, cam, sess.own[cam])
+            self.owned.add(cam)
+
+        def work(job):
+            for cam, ch in changed.items():
+                http_post_json(dev, s, _settings_url(cam), ch.settings)
+
+        def done(_):
+            for cam, ch in changed.items():
+                self.review[cam] = {"before": sess.own[cam], "after": ch.settings}
+            if self.selected in changed:
+                self._fill_spins(changed[self.selected].settings)
+            self.spot_session = None
+            self.spot_status.setText(
+                f"Changed {', '.join(sorted(changed))}: Keep or Undo. Field profile: {prof.name}"
+            )
+            self._refresh_panel()
+
+        def failed(e):
+            QMessageBox.warning(self, "HOTVision", e)
+            self.undo(sorted(changed), quiet=True)
+
+        Job(work).start(done, failed)
+
+    def cancel_spots(self):
+        sess = self.spot_session
+        if sess is None or self.runs:
+            return
+        if sess.spots:
+            r = QMessageBox.question(
+                self, "Cancel", f"Forget the {len(sess.spots)} spot(s) measured so far? (The report stays saved.)"
+            )
+            if r != QMessageBox.StandardButton.Yes:
+                return
+        self.spot_session = None
+        self.ctx.log("Cameras: tuning across spots cancelled")
+        self._refresh_panel()
+
+    def open_spot_report(self):
+        if self.spot_report is not None and self.spot_report.exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.spot_report)))
+
+    def _spot_count_changed(self, n: int):
+        sess = self.spot_session
+        if sess is not None:
+            sess.n_spots = max(n, len(sess.spots))
+        self._refresh_spots()
+
+    def _spot_rank_changed(self):
+        sess = self.spot_session
+        if sess is not None:
+            sess.rank = self.spot_rank.currentData() or sess.rank
+        self._refresh_spots()
+
+    def _refresh_spots(self):
+        if not hasattr(self, "b_spot"):
+            return
+        sess, busy = self.spot_session, bool(self.runs)
+        n = sess.n_spots if sess else self.spot_count.value()
+        k = sess.next_spot() if sess else 1
+        self.b_spot.setText(f"Measure spot {min(k, n)} of {n}")
+        self.b_spot.setEnabled(not busy and (sess is None or not sess.complete) and not self._changed_cams())
+        self.b_spot_choose.setEnabled(not busy and sess is not None and bool(sess.spots))
+        self.b_spot_cancel.setEnabled(not busy and sess is not None)
+        self.spot_same.setEnabled(sess is None)
+        self.b_spot_report.setEnabled(self.spot_report is not None)
+        spot_run = next((r for r in self._unique_runs() if r.spot), None)
+        if spot_run is not None:
+            self.spot_status.setText(f"Measuring {spot_run.tune.progress}. Keep the robot still.")
+        elif sess is not None:
+            done = ", ".join(str(i) for i in sorted(sess.spots)) or "none"
+            nxt = "All spots measured: press Choose settings." if sess.complete else f"Drive to spot {k}, then Measure."
+            self.spot_status.setText(f"Spots measured: {done}. {nxt}")
 
     # ------------------------------------------------------------ backup / restore (whole camera config)
     def _backup_dir(self, dev) -> Path:
@@ -1180,9 +1520,12 @@ class CamerasTab(QWidget):
         if not self.runs:
             return
         cams = sorted(self.runs)
+        spot = next((r.tune.index for r in self._unique_runs() if r.spot), None)
         self.runs.clear()
         self._tuning_stopped()
         self.ctx.log(f"Cameras: {reason} ({', '.join(cams)})")
+        if spot is not None:
+            self.ctx.log(f"Cameras: spot {spot} wasn't finished; the spots before it are kept. Measure it again.")
         if self.ctx.gate(manual=True, transfer=False).allowed:
             self.undo(cams, quiet=True)
         else:
@@ -1286,9 +1629,7 @@ class CamerasTab(QWidget):
         """Quitting: stop streams and tuning; put back settings that weren't kept (short, blocking)."""
         self.tune_timer.stop()
         self.runs.clear()
-        if self._fast_uid is not None:
-            self.ctx.nt.unsubscribe(self._fast_uid)
-            self._fast_uid = None
+        self._fast_unsubscribe()
         self.stop_all()
         dev = self.device() or self._tune_dev
         if dev is None:
@@ -1325,9 +1666,11 @@ class CamerasTab(QWidget):
         lines += [f"{c}: no change — kept the old settings" for c in same]
         self.tune_status.setText("\n".join(lines))
         busy = bool(self.runs)
+        spots = self.spot_session is not None
         for b in (self.b_tune, self.b_tune_all, self.b_tune_same, self.b_restore, self.b_apply):
-            b.setEnabled(not busy)
+            b.setEnabled(not busy and not spots)
         self.b_stop.setEnabled(busy)
+        self._refresh_spots()
 
     def _fit_compare(self):
         """Exactly as tall as its header plus every row, so it never needs its own scrollbar."""
@@ -1340,7 +1683,7 @@ class CamerasTab(QWidget):
         cam = self.selected
         run = self.runs.get(cam or "")
         rev = self.review.get(cam or "", {})
-        if run is not None and run.group:
+        if run is not None and (run.group or run.spot):
             before, after = rev.get("before"), None
             bm = run.orig[1].get(cam) if run.orig else None
             am, bs, as_ = None, None, None
@@ -1364,6 +1707,9 @@ class CamerasTab(QWidget):
             ("Blown highlights", lambda m: "-" if m.blown is None else f"{m.blown * 100:.1f} %"),
             ("Crushed shadows", lambda m: "-" if m.crushed is None else f"{m.crushed * 100:.1f} %"),
             ("Pulsing (flicker)", lambda m: "-" if m.pulse is None else f"{m.pulse * 100:.1f} %"),
+            ("Pose jitter", lambda m: "-" if m.pos_jitter is None else f"{m.pos_jitter * 100:.1f} cm, {m.head_jitter or 0:.1f}°"),
+            ("Decision margin", lambda m: "-" if m.margin is None else f"{m.margin:.0f} (min {m.margin_min:.0f})"),
+            ("Reprojection error", lambda m: "-" if m.reproj is None else f"{m.reproj:.2f} px"),
             ("Picture", lambda m: ct.picture_problem(m) or ("OK" if m.mean is not None else "-")),
         ):
             rows.append((label, fn(bm) if bm else "", fn(am) if am else ""))
